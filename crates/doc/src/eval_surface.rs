@@ -1357,7 +1357,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .map_err(|e| DocError::Invalid(format!("Bend: {e}")))?;
                 let bent = kernel::bend_body(&mb.body, &opts)?;
                 if let Some(slot) = st.bodies.get_mut(i) {
-                    *slot = ModelBody { sheet: mb.sheet, component: mb.component, ..ModelBody::new(mb.name, bent, mb.feature) };
+                    *slot = mb.remade(crate::lineage::Traced::step(bent, &[&mb.traced()]));
                 }
             }
             Ok(())
@@ -1409,7 +1409,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 };
                 let twisted = kernel::twist_body(&mb.body, &opts)?;
                 if let Some(slot) = st.bodies.get_mut(i) {
-                    *slot = ModelBody { sheet: mb.sheet, component: mb.component, ..ModelBody::new(mb.name, twisted, mb.feature) };
+                    *slot = mb.remade(crate::lineage::Traced::step(twisted, &[&mb.traced()]));
                 }
             }
             Ok(())
@@ -1467,7 +1467,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 };
                 let tapered = kernel::taper_body(&mb.body, &opts)?;
                 if let Some(slot) = st.bodies.get_mut(i) {
-                    *slot = ModelBody { sheet: mb.sheet, component: mb.component, ..ModelBody::new(mb.name, tapered, mb.feature) };
+                    *slot = mb.remade(crate::lineage::Traced::step(tapered, &[&mb.traced()]));
                 }
             }
             Ok(())

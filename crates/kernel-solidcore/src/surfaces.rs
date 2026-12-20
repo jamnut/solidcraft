@@ -355,18 +355,26 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
     Body::from_record(record)
 }
 
+/// The body of a deformation's `record`, with its `history` relative to `target` (each face
+/// the operand face it is, mapped, or a piece of one), so names, attachments and picks carry
+/// over. The operand's construction sources do not: they describe its faces where they were.
+fn deformed_body(record: Brep, history: solidcore_ops::history::History, target: &Body) -> Result<Body> {
+    let h = record::from_ops_edit(&record, history, &BTreeSet::new());
+    Ok(Body::from_record(record)?.with_history_counts(h, &record::counts(&[target]))?.inherit_regularization_protection(target))
+}
+
 /// `target` bent round an axis as `options` say, through [`solidcore_ops::bend::bend_body`].
 pub fn bend_body(target: &Body, options: &solidcore_ops::bend::BendOptions) -> Result<Body> {
     if crate::watch::cancelled() {
         return Err(crate::watch::cancelled_error("bend"));
     }
     target.require_brep("Bend")?;
-    let record = crate::guard("Bend", || {
+    let (record, history) = crate::guard("Bend", || {
         // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
-        solidcore_ops::bend::bend_body(target.record(), options, solidcore_ops::Contract::Closed)
+        solidcore_ops::bend::bend_body_with_history(target.record(), options, solidcore_ops::Contract::Closed)
             .map_err(|e| KernelError::Failed(format!("Bend: {e}")))
     })?;
-    Body::from_record(record)
+    deformed_body(record, history, target)
 }
 
 /// `target` tapered along an axis as `options` say, through [`solidcore_ops::taper::taper_body`].
@@ -375,12 +383,12 @@ pub fn taper_body(target: &Body, options: &solidcore_ops::taper::TaperOptions) -
         return Err(crate::watch::cancelled_error("taper"));
     }
     target.require_brep("Taper")?;
-    let record = crate::guard("Taper", || {
+    let (record, history) = crate::guard("Taper", || {
         // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
-        solidcore_ops::taper::taper_body(target.record(), options, solidcore_ops::Contract::Closed)
+        solidcore_ops::taper::taper_body_with_history(target.record(), options, solidcore_ops::Contract::Closed)
             .map_err(|e| KernelError::Failed(format!("Taper: {e}")))
     })?;
-    Body::from_record(record)
+    deformed_body(record, history, target)
 }
 
 /// `target` twisted about an axis as `options` say, through [`solidcore_ops::twist::twist_body`].
@@ -389,12 +397,12 @@ pub fn twist_body(target: &Body, options: &solidcore_ops::twist::TwistOptions) -
         return Err(crate::watch::cancelled_error("twist"));
     }
     target.require_brep("Twist")?;
-    let record = crate::guard("Twist", || {
+    let (record, history) = crate::guard("Twist", || {
         // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
-        solidcore_ops::twist::twist_body(target.record(), options, solidcore_ops::Contract::Closed)
+        solidcore_ops::twist::twist_body_with_history(target.record(), options, solidcore_ops::Contract::Closed)
             .map_err(|e| KernelError::Failed(format!("Twist: {e}")))
     })?;
-    Body::from_record(record)
+    deformed_body(record, history, target)
 }
 
 /// `body` with the history `h` over operands of `counts` faces and edges when its order is the

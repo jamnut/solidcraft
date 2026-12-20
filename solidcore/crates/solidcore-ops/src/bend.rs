@@ -7,12 +7,13 @@
 
 pub use solidcore::deform::Neutral;
 use solidcore::deform::{bend_brep, BendMap, DeformOptions};
-use solidcore_convert::brep::{to_kernel, to_record, Unsupported};
 use solidcore_record::brep::Brep as Record;
 
-use crate::body::{finish_under, refused, Contract, Expect};
+use crate::body::Contract;
+use crate::deformed::deformed;
 use crate::error::status;
-use crate::session::run;
+use crate::history::History;
+use crate::split::Tool;
 use crate::{Error, Result};
 
 /// Options for [`bend_body`].
@@ -69,51 +70,30 @@ impl BendOptions {
 /// kernel's refusal (a bend tighter than the part, a part a full turn long, a fit it cannot
 /// certify within the tolerance), or the result contract's.
 pub fn bend_body(target: &Record, options: &BendOptions, contract: Contract) -> Result<Record> {
+    bend_body_with_history(target, options, contract).map(|(record, _)| record)
+}
+
+/// [`bend_body`], with the result's history relative to `target`: each face modified from the
+/// face it is, so names and attachments carry over ([`crate::deformed`]).
+///
+/// # Errors
+/// As [`bend_body`].
+pub fn bend_body_with_history(
+    target: &Record,
+    options: &BendOptions,
+    contract: Contract,
+) -> Result<(Record, History)> {
     if !(options.tolerance.is_finite() && options.tolerance > 0.0) {
         return Err(Error::Argument);
     }
     let map = BendMap::new(options.origin, options.normal, options.axis, options.radius)
         .map_err(status)?;
-    let mut refusal: Option<Error> = None;
-    let out = run("bend::body", |k| {
-        let (mut brep, _order) = match to_kernel(k, target, true) {
-            Ok(pair) => pair,
-            Err(Unsupported::Kernel(e)) => return Err(e),
-            Err(e) => {
-                refusal = Some(refused(e));
-                return Ok(None);
-            }
-        };
-        let expect = Expect::of_under(k, &mut brep, contract)?;
-        let deform_opts = DeformOptions {
-            tolerance: options.tolerance,
-            faces: None,
-        };
-        let bent = match bend_brep(k, &brep, &map, &deform_opts) {
-            Ok(b) => b,
-            Err(e) => {
-                refusal = Some(status(e));
-                return Ok(None);
-            }
-        };
-        let mut finished = match finish_under(k, bent, expect, contract)? {
-            Ok((b, _)) => b,
-            Err(e) => {
-                refusal = Some(e);
-                return Ok(None);
-            }
-        };
-        match to_record(k, &mut finished) {
-            Ok((rec, _)) => Ok(Some(rec)),
-            Err(Unsupported::Kernel(e)) => Err(e),
-            Err(e) => {
-                refusal = Some(refused(e));
-                Ok(None)
-            }
-        }
-    })?;
-    if let Some(e) = refusal {
-        return Err(e);
-    }
-    out.ok_or(Error::Argument)
+    let tools: Vec<Tool> = Vec::new();
+    let deform_opts = DeformOptions {
+        tolerance: options.tolerance,
+        faces: None,
+    };
+    deformed("bend::body", target, &tools, contract, |k, brep| {
+        bend_brep(k, brep, &map, &deform_opts)
+    })
 }

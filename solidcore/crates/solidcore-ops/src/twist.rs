@@ -9,14 +9,14 @@
 
 use solidcore::deform::{deform_brep, DeformOptions, TwistMap};
 pub use solidcore::deform::{Continuity, Law};
-use solidcore_convert::brep::{to_kernel, to_record, Unsupported};
 use solidcore_record::brep::Brep as Record;
 use solidcore_record::brep::Surface as RecordSurface;
 
-use crate::body::{finish_under, refused, Body, Contract, Expect};
+use crate::body::{Body, Contract};
+use crate::deformed::deformed;
 use crate::error::status;
-use crate::session::run;
-use crate::split::{split_faces, Tool};
+use crate::history::History;
+use crate::split::Tool;
 use crate::{Error, Result};
 
 /// Options for [`twist_body`].
@@ -54,6 +54,19 @@ pub struct TwistOptions {
 /// split's errors, the kernel's refusal (a fit it cannot certify within the tolerance), or the
 /// result contract's.
 pub fn twist_body(target: &Record, options: &TwistOptions, contract: Contract) -> Result<Record> {
+    twist_body_with_history(target, options, contract).map(|(record, _)| record)
+}
+
+/// [`twist_body`], with the result's history relative to `target`: each face modified from the
+/// face it is, or split from it at the start or end plane, so names and attachments carry over ([`crate::deformed`]).
+///
+/// # Errors
+/// As [`twist_body`].
+pub fn twist_body_with_history(
+    target: &Record,
+    options: &TwistOptions,
+    contract: Contract,
+) -> Result<(Record, History)> {
     if !(options.tolerance.is_finite() && options.tolerance > 0.0) {
         return Err(Error::Argument);
     }
@@ -65,57 +78,21 @@ pub fn twist_body(target: &Record, options: &TwistOptions, contract: Contract) -
         options.profile.clone(),
     )
     .map_err(status)?;
-    let split = split_at_ends(target, &map)?;
-    let target = split.as_ref().unwrap_or(target);
-    let mut refusal: Option<Error> = None;
-    let out = run("twist::body", |k| {
-        let (mut brep, _order) = match to_kernel(k, target, true) {
-            Ok(pair) => pair,
-            Err(Unsupported::Kernel(e)) => return Err(e),
-            Err(e) => {
-                refusal = Some(refused(e));
-                return Ok(None);
-            }
-        };
-        let expect = Expect::of_under(k, &mut brep, contract)?;
-        let deform_opts = DeformOptions {
-            tolerance: options.tolerance,
-            faces: None,
-        };
-        let twisted = match deform_brep(k, &brep, &map, &deform_opts) {
-            Ok(b) => b,
-            Err(e) => {
-                refusal = Some(status(e));
-                return Ok(None);
-            }
-        };
-        let mut finished = match finish_under(k, twisted, expect, contract)? {
-            Ok((b, _)) => b,
-            Err(e) => {
-                refusal = Some(e);
-                return Ok(None);
-            }
-        };
-        match to_record(k, &mut finished) {
-            Ok((rec, _)) => Ok(Some(rec)),
-            Err(Unsupported::Kernel(e)) => Err(e),
-            Err(e) => {
-                refusal = Some(refused(e));
-                Ok(None)
-            }
-        }
-    })?;
-    if let Some(e) = refusal {
-        return Err(e);
-    }
-    out.ok_or(Error::Argument)
+    let tools = end_tools(target, &map)?;
+    let deform_opts = DeformOptions {
+        tolerance: options.tolerance,
+        faces: None,
+    };
+    deformed("twist::body", target, &tools, contract, |k, brep| {
+        deform_brep(k, brep, &map, &deform_opts)
+    })
 }
 
-/// `target` with its faces split at the start and end planes of the twist, those of them the
-/// body reaches past on both sides ([`TwistMap::cut_planes`]); `None` when it reaches past
-/// neither (no face to split).
-fn split_at_ends(target: &Record, map: &TwistMap) -> Result<Option<Record>> {
-    let (body, order) = Body::from_record(target, true)?;
+/// The planes to split `target`'s faces at, the start and end planes of the twist that the
+/// body reaches past on both sides ([`TwistMap::cut_planes`]); none when it reaches past
+/// neither.
+fn end_tools(target: &Record, map: &TwistMap) -> Result<Vec<Tool>> {
+    let (body, _) = Body::from_record(target, true)?;
     let (lo, hi) = body.loose_bounds()?;
     let tools: Vec<Tool> = map
         .cut_planes(lo, hi)
@@ -129,14 +106,7 @@ fn split_at_ends(target: &Record, map: &TwistMap) -> Result<Option<Record>> {
             domain: [p.domain, p.domain],
         })
         .collect();
-    if tools.is_empty() {
-        return Ok(None);
-    }
-    let faces: Vec<usize> = (0..target.faces.len()).collect();
-    match split_faces(&body, &order, &faces, &tools)? {
-        Some((split, _)) => Ok(Some(split.to_record()?.0)),
-        None => Ok(None),
-    }
+    Ok(tools)
 }
 
 #[cfg(test)]

@@ -63,6 +63,7 @@ pub mod curve_sweep;
 pub mod cylinder_circle;
 pub mod cylinder_wall;
 pub mod datum;
+mod deformed;
 pub mod develop;
 pub mod dome;
 #[cfg(test)]

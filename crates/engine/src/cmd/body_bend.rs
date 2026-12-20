@@ -118,6 +118,56 @@ mod tests {
         assert!((m.volume - 192.0).abs() < 1e-6 && m.bbox.max.y.abs() < 1e-9, "{:?}", m.bbox);
     }
 
+    /// A sketch attaches to the far end of the bent plate (turned by phi = 20/R about the axis)
+    /// and follows it: a 0.5 mm circle at the end's middle cuts a 2 mm hole out of the plate's
+    /// bent volume, and after R becomes 45 the sketch lies on the end's new plane, the one through
+    /// the axis at phi = 20/45. (Within that plane a sketch attached by a face's history keeps the
+    /// plane's own frame, as on a Revolve's end face whose angle changes, so only the plane is
+    /// checked there.)
+    #[test]
+    fn body_bend_faces_keep_their_names_for_sketches() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        let hole = std::f64::consts::PI * 0.25 * 2.0;
+        let vol = |r: f64| 20.0 * 8.0 * 1.2 * (1.0 + 1.2 / (2.0 * r)) - hole;
+        run(&mut s, "parameters.add", json!({"name": "R", "expression": "30 mm"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -1.2, -4], "length": 20, "width": 1.2, "height": 8, "body_name": "Plate"}));
+        run(
+            &mut s,
+            "body.bend",
+            json!({"bodies": ["Plate"], "axis": {"origin": [0, "R", 0], "dir": [0, 0, 1]}, "neutral": {"origin": [0, 0, 0], "normal": [0, 1, 0]}, "tolerance": 0.001, "name": "Bend1"}),
+        );
+        // the end face's middle, at radius R + 0.6 from the axis, turned phi from the start
+        let phi = 20.0_f64 / 30.0;
+        let end = [30.6 * phi.sin(), 30.0 - 30.6 * phi.cos(), 0.0];
+        run(&mut s, "sketch.create", json!({"plane": {"face": end}, "name": "OnEnd"}));
+        // the end's middle in the sketch's own coordinates
+        let r = run(&mut s, "sketch.inspect", json!({}));
+        let v = |key: &str| -> [f64; 3] {
+            let a = r["plane"][key].as_array().unwrap_or_else(|| panic!("plane.{key}: {r}"));
+            [0, 1, 2].map(|i| a[i].as_f64().unwrap())
+        };
+        let (o, x, y) = (v("origin"), v("x_dir"), v("y_dir"));
+        let d = [end[0] - o[0], end[1] - o[1], end[2] - o[2]];
+        let dot = |a: [f64; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+        run(&mut s, "sketch.circle.center", json!({"center": [dot(x), dot(y)], "radius": 0.5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnEnd", "distance": 2, "operation": "cut", "direction": "negative", "name": "Hole"}));
+        let m = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap();
+        assert!((m.volume - vol(30.0)).abs() < 0.1, "volume {} vs {}", m.volume, vol(30.0));
+        run(&mut s, "parameters.change", json!({"name": "R", "expression": "45 mm"}));
+        let errors: Vec<String> = s.doc.features.iter().filter_map(|f| s.model.result(f.id).and_then(|res| res.error.clone())).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        // the end's plane holds the axis (0, 45) and the direction (sin phi, -cos phi)
+        let phi = 20.0_f64 / 45.0;
+        let n = [phi.cos(), phi.sin(), 0.0];
+        let r = run(&mut s, "sketch.inspect", json!({"sketch": "OnEnd"}));
+        let v = |key: &str| -> [f64; 3] { [0, 1, 2].map(|i| r["plane"][key][i].as_f64().unwrap_or(f64::NAN)) };
+        let (o, x, y) = (v("origin"), v("x_dir"), v("y_dir"));
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        assert!(dot([o[0], o[1] - 45.0, o[2]], n).abs() < 1e-6, "{r}");
+        assert!(dot(x, n).abs() < 1e-9 && dot(y, n).abs() < 1e-9, "{r}");
+    }
+
     /// The same plate bent by a sketch: a circle of diameter 10 centred at (0, 30) on XY gives
     /// the axis (its own radius is not used) and a line along y = 0 gives the neutral plane, so
     /// the bend is the one of radius 30. Moving the circle moves the axis and so the radius.

@@ -188,6 +188,29 @@ mod tests {
         assert!((v - even).abs() < even * 1e-5, "volume {v}, expected {even}");
     }
 
+    /// A sketch attaches to the top of a tapered bar (its 2 x 2 top, the 4 x 4 bar halved over
+    /// 10..20) and a 0.5 mm circle on it cuts a 1 mm hole that follows a change of the scale.
+    #[test]
+    fn body_taper_faces_keep_their_names_for_sketches() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "parameters.add", json!({"name": "K", "expression": "0.5", "unit": ""}));
+        run(&mut s, "solid.box", json!({"corner": [-2, -2, 0], "length": 4, "width": 4, "height": 30, "body_name": "Bar"}));
+        run(&mut s, "body.taper", json!({"bodies": ["Bar"], "axis": "Z", "start": 10, "length": 10, "scale": "K", "name": "Taper1"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 30]}, "name": "OnTop"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 0.5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "distance": 1, "operation": "cut", "direction": "negative", "name": "Hole"}));
+        let hole = 0.25 * std::f64::consts::PI;
+        for k in [0.5, 0.75] {
+            run(&mut s, "parameters.change", json!({"name": "K", "expression": format!("{k}")}));
+            let errors: Vec<String> = s.doc.features.iter().filter_map(|f| s.model.result(f.id).and_then(|r| r.error.clone())).collect();
+            assert!(errors.is_empty(), "{errors:?}");
+            let want = 160.0 + 16.0 * 10.0 * (1.0 + k + k * k) / 3.0 + 16.0 * k * k * 10.0 - hole;
+            let (v, ..) = measure(&s, "Bar");
+            assert!((v - want).abs() < want * 1e-5, "scale {k}: volume {v}, expected {want}");
+        }
+    }
+
     #[test]
     fn body_taper_refuses_bad_params() {
         let mut s = Session::new(solidcraft_doc::Document::new("test"));

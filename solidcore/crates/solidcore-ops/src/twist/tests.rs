@@ -70,6 +70,47 @@ fn a_square_bar_twists_a_quarter_turn() {
     }
 }
 
+/// The twisted bar's history: every face is a face of the bar mapped (its ends) or a piece of
+/// one (each side, split at both planes into three), so a name or attachment on the bar carries
+/// over; every edge but the eight the planes cut across the sides is one of the bar's, or a piece
+/// of one.
+#[test]
+fn a_twisted_bar_keeps_the_history_of_its_faces() {
+    use crate::history::{Change, FaceOrigin};
+    let bar = make_box([-2.0, -2.0, -5.0], [4.0, 4.0, 20.0]).unwrap();
+    let (rec, _) = bar.to_record().unwrap();
+    let (out, history) =
+        twist_body_with_history(&rec, &quarter_turn_over_10(), Contract::Proved).unwrap();
+    assert_eq!(history.faces.len(), out.faces.len());
+    assert_eq!(history.edges.len(), out.edges.len());
+    let mut pieces = vec![0usize; rec.faces.len()];
+    for f in &history.faces {
+        let [FaceOrigin::Face(i)] = f.origins.as_slice() else {
+            panic!("{f:?}")
+        };
+        pieces[*i] += 1;
+    }
+    for (i, n) in pieces.iter().enumerate() {
+        let change = history
+            .faces
+            .iter()
+            .find(|f| f.origins == [FaceOrigin::Face(i)])
+            .unwrap()
+            .change;
+        match n {
+            1 => assert_eq!(change, Change::Modified, "face {i}"),
+            3 => assert_eq!(change, Change::Split, "face {i}"),
+            _ => panic!("face {i} became {n} faces"),
+        }
+    }
+    assert_eq!(pieces.iter().filter(|n| **n == 3).count(), 4, "{pieces:?}");
+    let made = history.edges.iter().filter(|e| e.is_empty()).count();
+    assert_eq!(
+        made, 8,
+        "the two planes cut the four sides in eight new edges"
+    );
+}
+
 /// A round bar on the axis twists onto itself: its volume is the bar's (within what the refit
 /// of the round face, whose seam twists into a helix, may move it), and before the start and
 /// past the end its faces stay cylinders and planes, exactly.

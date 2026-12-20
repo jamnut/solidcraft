@@ -220,6 +220,31 @@ mod tests {
         assert!((v - 480.0).abs() < 0.2, "volume {v}");
     }
 
+    /// A sketch attaches to a face of a twisted body and follows it: the 20 x 20 x 40 bar's top
+    /// face, turned by the twist, takes a sketch whose 3 mm circle cuts a 5 mm deep hole
+    /// (16000 - 45π); changing the angle turns the top, and the hole with it, the volume the same.
+    /// A side face split by the twist's start plane takes a sketch too.
+    #[test]
+    fn body_twist_faces_keep_their_names_for_sketches() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "parameters.add", json!({"name": "A", "expression": "45 deg"}));
+        run(&mut s, "solid.box", json!({"center": [0, 0, 20], "length": 20, "width": 20, "height": 40, "body_name": "Bar"}));
+        run(&mut s, "body.twist", json!({"bodies": ["Bar"], "axis": "Z", "start": 10, "length": 20, "angle": "A", "name": "Twist1"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 40]}, "name": "OnTop"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "distance": 5, "operation": "cut", "direction": "negative", "name": "Hole"}));
+        let want = 16000.0 - 45.0 * std::f64::consts::PI;
+        let (v, ..) = measure(&s, "Bar");
+        assert!((v - want).abs() < want * 1e-5, "volume {v}, expected {want}");
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
+        let errors: Vec<String> = s.doc.features.iter().filter_map(|f| s.model.result(f.id).and_then(|r| r.error.clone())).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let (v, ..) = measure(&s, "Bar");
+        assert!((v - want).abs() < want * 1e-5, "volume {v}, expected {want}");
+        run(&mut s, "sketch.create", json!({"plane": {"face": [0, -10, 5]}, "name": "OnSide"}));
+    }
+
     /// The cuff: `(2u - 1)^3` of a quarter turn holds the middle still and turns the ends a
     /// quarter turn opposite ways. The formula reads a parameter (`P`, the power) and follows
     /// it: at power 1 the twist is even again, from -90 to 90 degrees.
