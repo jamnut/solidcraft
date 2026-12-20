@@ -19,6 +19,7 @@ use crate::{Result, Session};
 const CONTRACT: TypedContract<TwistBodyParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.twist", "Twist Body", crate::checked!("body.twist", twist_body))
+    .icon("body_twist")
     .begins_edit()
     .contract(&CONTRACT)
     .output(output_schema_for::<FeatureResult>)
