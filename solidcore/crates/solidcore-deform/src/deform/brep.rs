@@ -41,7 +41,7 @@ use crate::nurbs::knots::KnotVector;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::srf_fit::interp_given_knots;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
-use crate::topology::brep::mirror::{apply_deformed_geometry, transform_matrix};
+use crate::topology::brep::mirror::{apply_deformed_geometry, apply_deformed_geometry_with, transform_matrix};
 use crate::topology::brep::p1::{
     edges as brep_edges, faces as brep_faces, vertices as brep_vertices,
 };
@@ -60,7 +60,12 @@ const OP: &str = "deform::brep::deform_brep";
 const MAX_SAMPLES: usize = 65;
 
 /// Maximum sub-cells inspected while certifying one surface fit.
-const MAX_CERT_SURFACE_CELLS: usize = 65_536;
+const MAX_CERT_SURFACE_CELLS: usize = 131_072;
+
+/// Prototype: the per-surface cell cap, overridable with `SC_DEFORM_MAX_CELLS`.
+fn max_cells() -> usize {
+    std::env::var("SC_DEFORM_MAX_CELLS").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_CERT_SURFACE_CELLS)
+}
 
 /// The surface certificate's cell budget for each cell it starts from, when that is more than
 /// [`MAX_CERT_SURFACE_CELLS`] in all: room to quarter each cell four times over.
@@ -75,6 +80,8 @@ const SAMPLED_FIT_SHARE: f64 = 0.25;
 
 /// Maximum sub-intervals inspected while certifying one curve fit, boundary edge, or trim gap.
 const MAX_CERT_CURVE_SPANS: usize = 4_096;
+/// Prototype (lattice-deform): the curve certificate's span budget per span it starts from.
+const CERT_SPANS_PER_START_SPAN: usize = 64;
 
 /// Maximum subdivision depth during interval certification.
 const MAX_CERT_DEPTH: usize = 10;
@@ -103,6 +110,11 @@ const AIM_TRIM_SPANS: usize = 1_024;
 const TRIM_AIM_SAMPLES: u32 = 32;
 
 const IZ: Ivl = Ivl::new(0.0, 0.0);
+
+/// Prototype diagnostics (lattice-deform investigation): set `SC_DEFORM_DIAG=1`.
+fn diag() -> bool {
+    std::env::var_os("SC_DEFORM_DIAG").is_some()
+}
 
 /// Options for [`deform_brep`].
 #[derive(Debug, Clone)]
@@ -374,6 +386,13 @@ fn deform_brep_with(
     // certified error `eps_f + eps_e` stays strictly below `options.tolerance`.
     let fit_tol = 0.25 * options.tolerance;
 
+    let t_phase = std::time::Instant::now();
+    let phase = |name: &str| {
+        if diag() {
+            eprintln!("[diag] phase {name}: {} ms", t_phase.elapsed().as_millis());
+        }
+    };
+    phase("prepare");
     // 1. Precompute mapped vertices.
     let mut mapped_vertices: BTreeMap<VertexId, Point3> = BTreeMap::new();
     for &v in &affected_vertices {
@@ -386,9 +405,21 @@ fn deform_brep_with(
     let pieces = map.pieces();
 
     // 2. Precompute and certify refitted face surfaces.
+    //    Prototype (lattice-deform): exact and ruled images first, then the refits, which
+    //    only read: beside each other on the kernel's workers where the map (or each face's
+    //    piece) may be shared between threads (`SpaceMap::as_sync`), taken in face order so
+    //    the answers, the first error and the work counted are those of one-after-another.
+    // Prototype (lattice-deform): a refit is over the trim box grown by a margin (clipped to
+    // the source's own domain), so trim curve enclosures, which overhang their exact extent,
+    // stay on the fitted surface. `SC_DEFORM_MARGIN=0` keeps `face_uv_domain`'s own margin.
+    let margin: f64 = std::env::var("SC_DEFORM_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02);
     let mut refitted_faces: BTreeSet<FaceId> = BTreeSet::new();
+    // Faces given a ruled image: their edges are fitted as its lines were (see step 3).
+    let mut ruled_faces: BTreeSet<FaceId> = BTreeSet::new();
     let mut mapped_surfaces: BTreeMap<FaceId, Surface> = BTreeMap::new();
     let mut surface_bounds: BTreeMap<FaceId, f64> = BTreeMap::new();
+    // Faces left to refit: the face, its fit domain, its piece and the piece's slack.
+    let mut fit_jobs: Vec<(FaceId, Extent2d, Option<usize>, f64)> = Vec::new();
     for &f in &selected_faces {
         let domain = face_uv_domain(k, &mut out, f)?;
         // A map smooth only piece by piece: the piece for this face, and how far it may
@@ -397,25 +428,46 @@ fn deform_brep_with(
         // margin may reach past it (the piece is smooth there too, so the fit is unaffected).
         let trims =
             calculate_uv_domain_from_uv_trim_curves(k, &mut out, f, true, false, false)?.domain;
+        let piece = if pieces.is_empty() {
+            None
+        } else {
+            let surface = out
+                .face(f)?
+                .surface
+                .clone()
+                .ok_or_else(|| SolidError::invalid_input(OP, "face surface"))?;
+            // lattice-deform: the piece need only agree with the map on the face, not on the
+            // whole box of its trims (a fillet's curved end trims put the box's corners past
+            // a twist's end plane, where no piece agrees with it). Every box is met with the
+            // face's tight box (proved over the trimmed face).
+            let clip = face_clip_box(k, &out, f)?;
+            surface_piece(k, map, &surface, &trims, PIECE_SHARE * fit_tol, clip)?
+        };
         let surface = out
             .face(f)?
             .surface
             .as_ref()
             .ok_or_else(|| SolidError::invalid_input(OP, "face surface"))?;
-        let piece = if pieces.is_empty() {
-            None
-        } else {
-            surface_piece(k, map, surface, &trims, PIECE_SHARE * fit_tol)?
+        let (piece, slack) = match piece {
+            Some((i, slack)) if i < pieces.len() => (Some(i), slack),
+            _ => (None, 0.0),
         };
-        let (face_map, slack): (&dyn SpaceMap, f64) = match piece {
-            Some((i, slack)) => match pieces.get(i) {
-                Some(m) => (m.as_ref(), slack),
-                None => (map, 0.0),
-            },
-            None => (map, 0.0),
+        if diag() && !pieces.is_empty() {
+            let kind = format!("{:?}", surface.kind());
+            let kind: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
+            eprintln!("[diag] face {f:?} ({kind}) trims u[{:.4},{:.4}] v[{:.4},{:.4}]: piece {piece:?} slack {slack:.2e}", trims.u_min(), trims.u_max(), trims.v_min(), trims.v_max());
+        }
+        let face_map: &dyn SpaceMap = match piece {
+            Some(i) => pieces[i].as_ref(),
+            None => map,
         };
         if exact {
-            if let Some(image) = face_map.exact_surface(k, surface, &domain)? {
+            if let Some(mut image) = face_map.exact_surface(k, surface, &domain)? {
+                // Prototype (lattice-deform): a plane image whose points the map moves within
+                // it (a taper's or twist's end face) is the same bounded plane, whose parameter
+                // range may no longer hold the moved face, where the trims' certificate cannot
+                // evaluate it: widen the range to the images of the face's box, with margin.
+                widen_plane_over_image(k, &mut image, surface, &domain, face_map)?;
                 // Exact: no fit error for the trims' certificate to allow for.
                 mapped_surfaces.insert(f, image);
                 surface_bounds.insert(f, slack);
@@ -425,16 +477,77 @@ fn deform_brep_with(
         }
         let face_tol = fit_tol - slack;
         if let Some((image, bound)) = ruled_image(k, surface, &domain, face_map, face_tol)? {
+            ruled_faces.insert(f);
             mapped_surfaces.insert(f, image);
             surface_bounds.insert(f, round_up(bound + slack));
             continue;
         }
-        let (refitted, bound) = refit_surface(k, surface, &domain, face_map, face_tol)?;
-        refitted_faces.insert(f);
-        mapped_surfaces.insert(f, refitted);
-        surface_bounds.insert(f, round_up(bound + slack));
+        let domain = if margin > 0.0 {
+            let nat = surface.natural_uv_domain_with_nurb(k)?;
+            let (du, dv) = (domain.u_max() - domain.u_min(), domain.v_max() - domain.v_min());
+            let grow = |lo: f64, hi: f64, d: f64, nlo: f64, nhi: f64| {
+                let (a, b) = (lo - margin * d, hi + margin * d);
+                (if nlo.is_finite() { a.max(nlo) } else { a }, if nhi.is_finite() { b.min(nhi) } else { b })
+            };
+            let (u0, u1) = grow(domain.u_min(), domain.u_max(), du, nat.u_min(), nat.u_max());
+            let (v0, v1) = grow(domain.v_min(), domain.v_max(), dv, nat.v_min(), nat.v_max());
+            Extent2d::from_points(Point2::new(u0, v0), Point2::new(u1, v1))
+        } else {
+            domain
+        };
+        fit_jobs.push((f, domain, piece, slack));
+    }
+    let face_surface = |f: FaceId| -> Result<&Surface> {
+        out.face(f)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| SolidError::invalid_input(OP, "face surface"))
+    };
+    let shared: Option<Vec<&(dyn SpaceMap + Sync)>> = fit_jobs
+        .iter()
+        .map(|j| match j.2 {
+            Some(i) => pieces[i].as_sync(),
+            None => map.as_sync(),
+        })
+        .collect();
+    let beside = match shared {
+        Some(maps) if fit_jobs.len() > 1 && !solidcore_kernel::works_alone(k) => {
+            let surfaces: Vec<&Surface> =
+                fit_jobs.iter().map(|j| face_surface(j.0)).collect::<Result<_>>()?;
+            solidcore_kernel::work_out_beside(k, fit_jobs.len(), |wk, i| {
+                let t = std::time::Instant::now();
+                let (f, domain, _, slack) = &fit_jobs[i];
+                let r = refit_surface(wk, surfaces[i], domain, maps[i], fit_tol - slack);
+                if diag() {
+                    eprintln!("[diag] refit face {:?}: {} ms", f, t.elapsed().as_millis());
+                }
+                r
+            })
+        }
+        _ => None,
+    };
+    if let Some(answers) = beside {
+        for (&(f, _, _, slack), answer) in fit_jobs.iter().zip(answers) {
+            let (refitted, bound) = answer.take(k)?;
+            refitted_faces.insert(f);
+            mapped_surfaces.insert(f, refitted);
+            surface_bounds.insert(f, round_up(bound + slack));
+        }
+    } else {
+        for (f, domain, piece, slack) in &fit_jobs {
+            let face_map: &dyn SpaceMap = match piece {
+                Some(i) => pieces[*i].as_ref(),
+                None => map,
+            };
+            let (refitted, bound) =
+                refit_surface(k, face_surface(*f)?, domain, face_map, fit_tol - slack)?;
+            refitted_faces.insert(*f);
+            mapped_surfaces.insert(*f, refitted);
+            surface_bounds.insert(*f, round_up(bound + slack));
+        }
     }
 
+    phase("surfaces");
     // 3. Precompute and certify refitted edge curves.
     let mut reparameterized: BTreeSet<EdgeId> = BTreeSet::new();
     let mut mapped_curves: BTreeMap<EdgeId, Curve> = BTreeMap::new();
@@ -470,27 +583,40 @@ fn deform_brep_with(
                 continue;
             }
         }
-        let start_pt = topo_edge::start_vertex(&out, e)?.and_then(|v| {
-            mapped_vertices
-                .get(&v)
-                .copied()
-                .or_else(|| out.vertex(v).ok().map(|vx| vx.point))
-        });
-        let end_pt = topo_edge::end_vertex(&out, e)?.and_then(|v| {
-            mapped_vertices
-                .get(&v)
-                .copied()
-                .or_else(|| out.vertex(v).ok().map(|vx| vx.point))
-        });
-        let (refitted, bound) = refit_curve(
-            k,
-            curve,
-            interval,
-            start_pt,
-            end_pt,
-            edge_map,
-            fit_tol - slack,
-        )?;
+        // Prototype (lattice-deform): an end is pinned to its moved vertex only where the source
+        // curve meets that vertex. Imported edges may end within their tolerance of it instead
+        // (seen: 2.5e-3 mm after a cusp heal trimmed the curve); pinned, the fit could never come
+        // nearer Φ∘C than that gap. Unpinned, the vertex gap is certified with the others.
+        let (c0, c1) = (curve.evaluate_point(k, interval.min())?, curve.evaluate_point(k, interval.max())?);
+        let pin = |v: Option<VertexId>, c: Point3| -> Option<Point3> {
+            let v = v?;
+            let at = out.vertex(v).ok()?.point;
+            if diag() && (at - c).length() > 1e-7 {
+                eprintln!("[diag] edge end {:.3e} from its vertex: not pinned", (at - c).length());
+            }
+            ((at - c).length() <= 1e-7).then(|| mapped_vertices.get(&v).copied().unwrap_or(at))
+        };
+        let start_pt = pin(topo_edge::start_vertex(&out, e)?, c0);
+        let end_pt = pin(topo_edge::end_vertex(&out, e)?, c1);
+        // An edge of a face with a ruled image takes the fit its lines had (jamnut's pieced
+        // fit, from the same start): the image's boundary is then that same curve, and the
+        // trim gap stays near zero. Our span-wise fit of it would differ by both fits' errors.
+        let on_ruled = !ruled_faces.is_empty()
+            && topo_edge::faces(&out, e, None)?.iter().any(|f| ruled_faces.contains(f));
+        let (refitted, bound) = if on_ruled {
+            let (c, b, _) = refit_curve_from(
+                k,
+                curve,
+                interval,
+                (start_pt, end_pt),
+                edge_map,
+                fit_tol - slack,
+                9,
+            )?;
+            (c, b)
+        } else {
+            refit_curve(k, curve, interval, start_pt, end_pt, edge_map, fit_tol - slack)?
+        };
         mapped_curves.insert(e, refitted);
         edge_bounds.insert(e, round_up(bound + slack));
     }
@@ -536,67 +662,69 @@ fn deform_brep_with(
 
     // Classify closed-solid input by topology (`is_manifold_solid`), never by whether the
     // input volume sign was decided `Positive`.
+    phase("curves");
     let was_closed_solid = is_closed_solid(&out)?;
 
-    // A refitted face keeps its parameters, and so do its edges unless an exact image
-    // reparameterized one: its trims as they are then lie along the new edges on the new
-    // surface (to the fits' errors). A refitted face that closes on itself (with a seam edge)
-    // keeps them rather than have them rebuilt by projection, which can leave a trim
-    // near-degenerate by the seam where such a face is twisted hard. They are proved as
-    // stored below, as rebuilt ones are.
-    let mut kept_trims: Vec<(crate::topology::EdgeuseId, Curve)> = Vec::new();
-    let mut keep_faces: BTreeSet<FaceId> = BTreeSet::new();
-    for &f in &refitted_faces {
-        if seam_uses(&out, f)?.is_empty() {
-            continue;
-        }
+    // Prototype (lattice-deform), with jamnut's seam-face rule: a refitted face keeps its
+    // source's UV parameterization (`F(u, v) ≈ Φ(S(u, v))`), and so do its edges unless an exact
+    // image reparameterized one, so the source pcurves are already the right trim curves, and
+    // step 5 proves their gaps against exactly the budget it assumes. Re-projecting them
+    // instead must guess the seam side on a closed surface and can put both uses of a seam
+    // edge on the same side (a twisted sphere: zero trimmed area). Faces with an exact or ruled
+    // image, or an edgeuse without a usable source pcurve, are projected.
+    // `SC_DEFORM_REPROJECT=1` keeps the source pcurves only on refitted faces with a seam.
+    let keep_pcurves = std::env::var("SC_DEFORM_REPROJECT").map_or(true, |v| v != "1");
+    let mut kept_pcurves: Vec<(crate::topology::EdgeuseId, Curve)> = Vec::new();
+    let mut project_faces: BTreeSet<FaceId> = BTreeSet::new();
+    for &f in &selected_faces {
+        let mut keep = refitted_faces.contains(&f) && (keep_pcurves || !seam_uses(&out, f)?.is_empty());
         let mut trims = Vec::new();
-        let mut keep = true;
-        for l in crate::topology::face::p2::loops(&out, f, false, None)? {
-            let Some(lu) = out.loop_(l)?.loopuse else {
-                continue;
-            };
-            for eu in crate::topology::loopuse::edgeuses(&out, lu, None, None)? {
-                let e = out.edgeuse(eu)?.edge;
-                let (trim, _) = eu1::uv_trim_curve(&out, eu)?;
-                match (e, trim) {
-                    (Some(e), Some(trim)) if !reparameterized.contains(&e) => {
-                        trims.push((eu, trim.clone()));
+        if keep {
+            for l in crate::topology::face::p2::loops(&out, f, false, None)? {
+                let Some(lu) = out.loop_(l)?.loopuse else { continue };
+                for eu in crate::topology::loopuse::edgeuses(&out, lu, None, None)? {
+                    let e = out.edgeuse(eu)?.edge;
+                    match (e, eu1::uv_trim_curve(&out, eu)?) {
+                        (Some(e), (Some(c), _)) if !reparameterized.contains(&e) => trims.push((eu, c.clone())),
+                        _ => keep = false,
                     }
-                    _ => keep = false,
                 }
             }
         }
         if keep {
-            keep_faces.insert(f);
-            kept_trims.extend(trims);
+            kept_pcurves.extend(trims);
+        } else {
+            project_faces.insert(f);
         }
     }
-    let rebuild: BTreeSet<FaceId> = selected_faces.difference(&keep_faces).copied().collect();
 
+    phase("closed + pcurves kept");
     // 4. Apply all geometry replacements inside `plain_edit` with `adjust_tolerances = false`.
-    apply_deformed_geometry(
-        k,
-        &mut out,
-        &mapped_vertices,
-        mapped_curves,
-        mapped_surfaces,
-        &rebuild,
-    )?;
-    for (eu, trim) in kept_trims {
-        eu1::set_uv_trim_curve(
+    // Prototype (lattice-deform): the kept pcurves are set inside the edit and their faces skip
+    // the projection they would replace (most of the edit's time). `SC_DEFORM_PROJECT_ALL=1`
+    // projects every face first, as before.
+    let project_all = std::env::var("SC_DEFORM_PROJECT_ALL").is_ok_and(|v| v == "1");
+    if !project_all {
+        apply_deformed_geometry_with(
+            k,
             &mut out,
-            eu,
-            eu1::UvTrimCurveArg::New(Box::new(trim)),
-            0.0,
-            true,
-            None,
+            &mapped_vertices,
+            mapped_curves,
+            mapped_surfaces,
+            &selected_faces,
+            Some((&kept_pcurves, &project_faces)),
         )?;
+    } else {
+        apply_deformed_geometry(k, &mut out, &mapped_vertices, mapped_curves, mapped_surfaces, &selected_faces)?;
+        for (eu, c) in kept_pcurves {
+            eu1::set_uv_trim_curve(&mut out, eu, eu1::UvTrimCurveArg::New(Box::new(c)), 0.0, true, None)?;
+        }
     }
 
     // 4b. A rebuilt trim along its surface's own boundary may stray a hair outside the
     //     surface's domain, where the trim certificate cannot evaluate it: pull it back in.
     keep_trims_in_domain(k, &mut out, &selected_faces)?;
+    phase("apply geometry");
 
     // 5. Certify every rebuilt trim curve and vertex gap against the construction bound and
     //    raise local tolerances strictly to the proved, enclosed gaps.
@@ -607,14 +735,42 @@ fn deform_brep_with(
         &surface_bounds,
         &edge_bounds,
         options.tolerance,
+        map.as_sync().is_some(),
     )?;
+    phase("trim gaps");
 
     out.refresh_cached_topology();
 
+    if diag() {
+        for &f in &selected_faces {
+            let loops = crate::topology::face::p2::loops(&out, f, false, None)?;
+            for l in loops {
+                let Some(lu) = out.loop_(l)?.loopuse else { continue };
+                for eu in crate::topology::loopuse::edgeuses(&out, lu, None, None)? {
+                    let e = out.edgeuse(eu)?.edge;
+                    if let (Some(c), _) = eu1::uv_trim_curve(&out, eu)? {
+                        let iv = c.natural_interval();
+                        let a = c.evaluate_point(k, iv.min())?;
+                        let b = c.evaluate_point(k, iv.max())?;
+                        let m = c.evaluate_point(k, 0.5 * (iv.min() + iv.max()))?;
+                        eprintln!(
+                            "[diag] face {f:?} loop {l:?} eu {eu:?} edge {e:?}: uv ({:.4},{:.4}) -> ({:.4},{:.4}) -> ({:.4},{:.4})",
+                            a.x, a.y, m.x, m.y, b.x, b.y
+                        );
+                    } else {
+                        eprintln!("[diag] face {f:?} loop {l:?} eu {eu:?} edge {e:?}: no uv curve");
+                    }
+                }
+            }
+        }
+    }
     if was_closed_solid {
         match validation::volume_sign(k, &mut out)? {
             VolumeSign::Positive(_) => {}
-            VolumeSign::Negative(_) | VolumeSign::Undecided(_) => {
+            sign @ (VolumeSign::Negative(_) | VolumeSign::Undecided(_)) => {
+                if diag() {
+                    eprintln!("[diag] volume sign: {}", format!("{sign:?}").chars().take(400).collect::<String>());
+                }
                 return Err(SolidError::invalid_input(
                     OP,
                     "deformed solid collapsed or inverted",
@@ -803,6 +959,62 @@ fn check_boundary_edge_fixed(
     Ok(())
 }
 
+/// Prototype (lattice-deform): the tight box of face `f` (proved over the trimmed face),
+/// grown by 1e-9 and a few ulps; `None` where it cannot be had.
+fn face_clip_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Box3>> {
+    let e = match crate::query::face::p3::calculate_tight_bounding_box(k, b, f) {
+        Ok(e) => e,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let (lo, hi) = (e.min(), e.max());
+    let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
+    if !lo.iter().chain(&hi).all(|x| x.is_finite()) || (0..3).any(|i| lo[i] > hi[i]) {
+        return Ok(None);
+    }
+    // The box is of the surface's points on the face, so only its own accuracy is covered
+    // (not the face's modelling tolerance: past a twist's end plane a piece parts from the
+    // map in proportion, and the budget is a share of the fit tolerance).
+    let grow = 1e-9 + 16.0 * f64::EPSILON * lo.iter().chain(&hi).fold(0.0_f64, |m, x| m.max(x.abs()));
+    Ok(Some(std::array::from_fn(|i| (lo[i] - grow, hi[i] + grow))))
+}
+
+/// Prototype (lattice-deform): a [`SurfaceKind::Plane`] `image` of `surface` over `domain`
+/// gets its parameter range widened to hold the projections of `map`'s images of a grid of the
+/// face's box, grown by a quarter of the span and 1 mm each way. (Not a bound: a range still too
+/// small fails the trims' certificate, and the deform is redone without exact images.)
+fn widen_plane_over_image(
+    k: &Kernel,
+    image: &mut Surface,
+    surface: &Surface,
+    domain: &Extent2d,
+    map: &dyn SpaceMap,
+) -> Result<()> {
+    let SurfaceKind::Plane(plane) = image.kind() else {
+        return Ok(());
+    };
+    let cur = plane.natural_uv_domain();
+    let (mut u0, mut u1, mut v0, mut v1) = (cur.u_min(), cur.u_max(), cur.v_min(), cur.v_max());
+    const N: u32 = 8;
+    for i in 0..=N {
+        for j in 0..=N {
+            let uv = domain.evaluate(f64::from(i) / f64::from(N), f64::from(j) / f64::from(N));
+            let q = map.map_point(k, surface.evaluate_point(k, uv)?)?;
+            let w = plane.project_point_to_uv_domain(q);
+            (u0, u1, v0, v1) = (u0.min(w.x), u1.max(w.x), v0.min(w.y), v1.max(w.y));
+        }
+    }
+    let (gu, gv) = (0.25 * (u1 - u0) + 1.0, 0.25 * (v1 - v0) + 1.0);
+    let wide = Extent2d::from_bounds(u0 - gu, v0 - gv, u1 + gu, v1 + gv);
+    if !(wide.u_min().is_finite() && wide.u_max().is_finite() && wide.v_min().is_finite() && wide.v_max().is_finite()) {
+        return Ok(());
+    }
+    if let SurfaceKind::Plane(plane) = image.kind_mut() {
+        plane.update_analytical_domain(&wide);
+    }
+    Ok(())
+}
+
 /// The piece of `map` ([`SpaceMap::pieces`]) for a face: the one whose gap from the map
 /// ([`SpaceMap::piece_gap`]) over `surface` on `trims` (the box of the face's trims, which
 /// holds it) is least and at most `budget`, with that gap; `None` where none is. The gap is
@@ -815,21 +1027,41 @@ fn surface_piece(
     surface: &Surface,
     trims: &Extent2d,
     budget: f64,
+    clip: Option<Box3>,
 ) -> Result<Option<(usize, f64)>> {
     let count = map.pieces().len();
     // First the hull of the control points of the surface's part over the trims: tight for a
     // face whose edge lies on a plane a piece ends at.
     if let Some(hull) = surface_hull_box(k, surface, trims)? {
         let best = (0..count)
-            .filter_map(|i| map.piece_gap(i, hull).map(|g| (i, g)))
+            .filter_map(|i| {
+                let h = match clip {
+                    Some(c) => std::array::from_fn(|j| (hull[j].0.max(c[j].0), hull[j].1.min(c[j].1))),
+                    None => hull,
+                };
+                map.piece_gap(i, h).map(|g| (i, g))
+            })
             .filter(|&(_, g)| g <= budget)
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if best.is_some() {
             return Ok(best);
         }
     }
-    let Some(prep) = PreparedSurface::of(k, surface)? else {
-        return Ok(None);
+    // lattice-deform: a procedural blend through its NURBS net, every box grown by the net's
+    // bound (`|S - net| <= pad`), as the fit certificate does (`blend_net_cost`).
+    let (prep, pad) = match PreparedSurface::of(k, surface)? {
+        Some(p) => (p, 0.0),
+        None => match PreparedSurface::of_blend_net(k, surface)? {
+            Some(pb) => pb,
+            None => return Ok(None),
+        },
+    };
+    // The box met with `clip`; `None` where they do not meet, so the face has no point there.
+    let grown = |b: Box3| -> Option<Box3> {
+        let b = b.map(|(lo, hi)| (lo - pad, hi + pad));
+        let Some(c) = clip else { return Some(b) };
+        let m: Box3 = std::array::from_fn(|i| (b[i].0.max(c[i].0), b[i].1.min(c[i].1)));
+        m.iter().all(|&(lo, hi)| lo <= hi).then_some(m)
     };
     let mut best: Option<(usize, f64)> = None;
     'piece: for i in 0..count {
@@ -852,9 +1084,12 @@ fn surface_piece(
             let Some(mid) = prep.jet_ivl(Ivl::from(um), Ivl::from(vm), 0)? else {
                 continue 'piece;
             };
-            match map.piece_gap(i, v3_to_box(mid.p)) {
-                Some(g) if g <= budget => {}
-                _ => continue 'piece,
+            // (a middle off the face decides nothing: the cell is bounded below)
+            if let Some(m) = grown(v3_to_box(mid.p)) {
+                match map.piece_gap(i, m) {
+                    Some(g) if g <= budget => {}
+                    _ => continue 'piece,
+                }
             }
             let (u_ivl, v_ivl) = (Ivl::new(u0, u1), Ivl::new(v0, v1));
             let Some(cell) = prep.jet_ivl(u_ivl, v_ivl, 1)? else {
@@ -867,7 +1102,10 @@ fn surface_piece(
                     v3_scale(cell.sv, v_ivl - Ivl::from(vm)),
                 ),
             );
-            let gap = map.piece_gap(i, v3_to_box(v3_meet(mvf, cell.p)));
+            let Some(cell_box) = grown(v3_to_box(v3_meet(mvf, cell.p))) else {
+                continue; // no point of the face in this cell
+            };
+            let gap = map.piece_gap(i, cell_box);
             match gap {
                 Some(g) if g <= budget => worst = worst.max(g),
                 Some(_) => {
@@ -1081,6 +1319,14 @@ fn refit_surface(
     let v0 = domain.v_min();
     let v1 = domain.v_max();
 
+    // Prototype (lattice-deform): fit span by span between the source surface's C¹-or-less
+    // knot lines, so a source that is only C¹ in its parameters (the rational arcs of an
+    // analytic cylinder, sphere or torus) does not limit the cubic fit to O(h²) convergence.
+    // `SC_DEFORM_SPANS=0` restores the single-span fit.
+    if std::env::var("SC_DEFORM_SPANS").map_or(true, |v| v != "0") {
+        return refit_surface_spans(k, surface, domain, map, tol);
+    }
+
     let mut nu: usize = 5;
     let mut nv: usize = 5;
     // Fit each span between the source's knot lines of continuity C1 or less (a rational
@@ -1123,6 +1369,37 @@ fn refit_surface(
         let bsurf = BSplineSurface::from_nurb(nurb, false);
         let candidate = Surface::new(SurfaceKind::BSpline(bsurf));
 
+        if diag() {
+            // Sampled fit error, 8 samples per grid cell and direction: max and where.
+            let n = (nu - 1) * 8;
+            let m = (nv - 1) * 8;
+            let (mut worst, mut at) = (0.0_f64, (0.0, 0.0));
+            let mut interior = 0.0_f64;
+            let mut hist = [0usize; 4]; // cells by error band: <tol/4, <tol, <4 tol, >=4 tol
+            for i in 0..=n {
+                for j in 0..=m {
+                    let u = u0 + (u1 - u0) * i as f64 / n as f64;
+                    let v = v0 + (v1 - v0) * j as f64 / m as f64;
+                    let q = map.map_point(k, surface.evaluate_point(k, Point2::new(u, v))?)?;
+                    let f = candidate.evaluate_point(k, Point2::new(u, v))?;
+                    let d = q.distance(f);
+                    let band = if d < tol / 4.0 { 0 } else if d < tol { 1 } else if d < 4.0 * tol { 2 } else { 3 };
+                    hist[band] += 1;
+                    // Interior: away from the first and last grid cell in both directions.
+                    if i >= 8 && i <= n - 8 && j >= 8 && j <= m - 8 {
+                        interior = interior.max(d);
+                    }
+                    if d > worst {
+                        worst = d;
+                        at = (u, v);
+                    }
+                }
+            }
+            eprintln!(
+                "[diag]   sampled fit error max {worst:.3e} at (u {:.3}, v {:.3}), interior max {interior:.3e}; samples <tol/4 {} <tol {} <4tol {} >=4tol {}",
+                at.0, at.1, hist[0], hist[1], hist[2], hist[3]
+            );
+        }
         // A fit whose error, sampled inside its cells, already uses much of `tol` is refined
         // before any proof is tried (while it still can be): proving it would cost far more.
         let can_refine = nu < MAX_SAMPLES || nv < MAX_SAMPLES;
@@ -1136,9 +1413,25 @@ fn refit_surface(
         } else {
             certify_surface_fit(k, surface, &candidate, &us, &vs, map, tol)?
         };
+        if diag() {
+            let kind = format!("{:?}", surface.kind());
+            let kind: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
+            let o = match &outcome {
+                CertOutcome::Certified(b) => format!("certified bound {b:.3e}"),
+                CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => "needs refine".into(),
+                CertOutcome::Uncertifiable => "UNCERTIFIABLE".into(),
+            };
+            eprintln!(
+                "[diag] refit_surface {kind} u[{u0:.4},{u1:.4}] v[{v0:.4},{v1:.4}] grid {nu}x{nv} tol {tol:.1e}: {o}"
+            );
+        }
         match outcome {
             CertOutcome::Certified(bound) => return Ok((candidate, bound)),
-            CertOutcome::NeedsRefine { refine_u, refine_v } => {
+            CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => {
+                let (refine_u, refine_v) = match outcome {
+                    CertOutcome::NeedsRefine { refine_u, refine_v } => (refine_u, refine_v),
+                    _ => (true, true),
+                };
                 let next_u = if refine_u && nu < MAX_SAMPLES {
                     (nu.saturating_sub(1) * 2 + 1).min(MAX_SAMPLES)
                 } else {
@@ -1166,6 +1459,488 @@ fn refit_surface(
             }
         }
     }
+}
+
+/// Most samples in one span of [`refit_surface_spans`], per direction.
+const MAX_SPAN_SAMPLES: usize = 257;
+/// Prototype (lattice-deform): most samples per direction for [`refit_surface_spans`], all spans
+/// together. Spans are doubled one by one where they fail, so this is rarely all used.
+const MAX_SURFACE_SAMPLES: usize = 1025;
+/// Prototype (lattice-deform): the span-wise edge curve fit's own budget. An edge with many
+/// spans (a round along a long B-spline outline: 20+) runs out of `MAX_SPAN_SAMPLES` at a few
+/// samples per span; a curve's dense solve stays cheap at this size.
+const MAX_CURVE_SPAN_SAMPLES: usize = 1025;
+
+/// The source surface's interior knot values in `(lo, hi)` where it is at most C¹ (knot
+/// multiplicity at least degree − 1), per direction. Empty for a plane or a smooth source.
+fn source_breaks(k: &Kernel, surface: &Surface, dom: &Extent2d) -> Result<(Vec<f64>, Vec<f64>)> {
+    let Some(PreparedSurface::Nurbs { nurbs, .. }) = PreparedSurface::of(k, surface)? else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let breaks = |knots: &[f64], p: usize, lo: f64, hi: f64| -> Vec<f64> {
+        let eps = 1e-9 * (hi - lo).abs().max(1.0);
+        let mut out: Vec<f64> = Vec::new();
+        let mut i = 0;
+        while i < knots.len() {
+            let x = knots[i];
+            let mut mult = 1;
+            while i + mult < knots.len() && (knots[i + mult] - x).abs() <= 1e-12 {
+                mult += 1;
+            }
+            if x > lo + eps && x < hi - eps && mult + 1 >= p {
+                out.push(x);
+            }
+            i += mult;
+        }
+        if out.len() > 32 {
+            Vec::new()
+        } else {
+            out
+        }
+    };
+    Ok((
+        breaks(&nurbs.u, nurbs.p, dom.u_min(), dom.u_max()),
+        breaks(&nurbs.v, nurbs.q, dom.v_min(), dom.v_max()),
+    ))
+}
+
+/// Parameters and cubic knot vector for interpolation span by span: `per` intervals in each
+/// span between consecutive breakpoints and a double knot (a C¹ joint, as smooth as the
+/// source's parameterization there) at each interior breakpoint. A C⁰ joint (triple knot) is
+/// refused by `check_brep` ("Bad Surf Discontinuity"). Points = control points = `spans·per+1`.
+fn span_params_knots(b: &[f64], per: usize) -> (Vec<f64>, Vec<f64>) {
+    span_params_knots_each(b, &vec![per; b.len() - 1])
+}
+
+/// [`span_params_knots`] with its own sample count per span (each at least 3).
+fn span_params_knots_each(b: &[f64], pers: &[usize]) -> (Vec<f64>, Vec<f64>) {
+    let m = b.len() - 1;
+    let mut params = Vec::with_capacity(pers.iter().sum::<usize>() + 1);
+    let mut knots = vec![b[0]; 4];
+    for i in 0..m {
+        let per = pers[i];
+        let (a, c) = (b[i], b[i + 1]);
+        for j in 0..per {
+            params.push(if j == 0 { a } else { a + (c - a) * (j as f64 / per as f64) });
+        }
+        // Span 0: not-a-knot at both ends (k-3 interior knots); later spans one more (k-2),
+        // paying for the double knot at their left joint, so points = control points.
+        let first = if i == 0 { 2 } else { 1 };
+        for j in first..per.saturating_sub(1) {
+            knots.push(a + (c - a) * (j as f64 / per as f64));
+        }
+        if i + 1 < m {
+            knots.extend([c, c]);
+        }
+    }
+    params.push(b[m]);
+    knots.extend([b[m]; 4]);
+    (params, knots)
+}
+
+/// Row of all cubic-or-other B-spline basis values at `t` (NURBS Book A2.1/A2.2), length `ncp`.
+fn basis_row(knots: &[f64], p: usize, t: f64, ncp: usize) -> Vec<f64> {
+    let mut span = p;
+    if t >= knots[ncp] {
+        span = ncp - 1;
+    } else {
+        while span + 1 < ncp && knots[span + 1] <= t {
+            span += 1;
+        }
+    }
+    let mut n = vec![0.0; p + 1];
+    let mut left = vec![0.0; p + 1];
+    let mut right = vec![0.0; p + 1];
+    n[0] = 1.0;
+    for j in 1..=p {
+        left[j] = t - knots[span + 1 - j];
+        right[j] = knots[span + j] - t;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let den = right[r + 1] + left[j - r];
+            let temp = if den == 0.0 { 0.0 } else { n[r] / den };
+            n[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        n[j] = saved;
+    }
+    let mut row = vec![0.0; ncp];
+    for (r, &v) in n.iter().enumerate() {
+        row[span - p + r] = v;
+    }
+    row
+}
+
+/// Solves `a · x = b` for several right-hand sides by Gaussian elimination with partial
+/// pivoting; `None` when singular (Schoenberg-Whitney violated).
+fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<[f64; 3]>) -> Option<Vec<[f64; 3]>> {
+    let n = a.len();
+    for col in 0..n {
+        let piv = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        if a[piv][col].abs() < 1e-14 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        for r in col + 1..n {
+            let f = a[r][col] / a[col][col];
+            if f == 0.0 {
+                continue;
+            }
+            for c in col..n {
+                a[r][c] -= f * a[col][c];
+            }
+            for d in 0..3 {
+                b[r][d] -= f * b[col][d];
+            }
+        }
+    }
+    for r in (0..n).rev() {
+        for c in r + 1..n {
+            for d in 0..3 {
+                b[r][d] -= a[r][c] * b[c][d];
+            }
+        }
+        for d in 0..3 {
+            b[r][d] /= a[r][r];
+        }
+    }
+    Some(b)
+}
+
+/// Solves `a · x = b` for many right-hand sides at once (rows of `b`), one elimination with
+/// partial pivoting; `None` when singular.
+fn solve_dense_rows(mut a: Vec<Vec<f64>>, mut b: Vec<Vec<f64>>) -> Option<Vec<Vec<f64>>> {
+    let n = a.len();
+    let w = b.first().map_or(0, Vec::len);
+    for col in 0..n {
+        let piv = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        if a[piv][col].abs() < 1e-14 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        let (top, rest) = a.split_at_mut(col + 1);
+        let (btop, brest) = b.split_at_mut(col + 1);
+        let (prow, pb) = (&top[col], &btop[col]);
+        for (row, brow) in rest.iter_mut().zip(brest.iter_mut()) {
+            let f = row[col] / prow[col];
+            if f == 0.0 {
+                continue;
+            }
+            for c in col..n {
+                row[c] -= f * prow[c];
+            }
+            for d in 0..w {
+                brow[d] -= f * pb[d];
+            }
+        }
+    }
+    for r in (0..n).rev() {
+        for c in r + 1..n {
+            let f = a[r][c];
+            if f == 0.0 {
+                continue;
+            }
+            let (head, tail) = b.split_at_mut(c);
+            let bc = &tail[0];
+            for d in 0..w {
+                head[r][d] -= f * bc[d];
+            }
+        }
+        let piv = a[r][r];
+        for d in 0..w {
+            b[r][d] /= piv;
+        }
+    }
+    Some(b)
+}
+
+/// Bicubic interpolation of `grid` at `us × vs` with the given (possibly multiple-knot) knot
+/// vectors, by dense collocation (the kernel's banded routine accepts simple knots only).
+fn interp_dense(
+    grid: &[Vec<Vec3>],
+    us: &[f64],
+    vs: &[f64],
+    knu_vec: Vec<f64>,
+    knv_vec: Vec<f64>,
+) -> Result<crate::nurbs::srf_basic::Surface> {
+    use crate::nurbs::crv_fit::p1::FitPoint;
+    let (nu, nv) = (us.len(), vs.len());
+    let au: Vec<Vec<f64>> = us.iter().map(|&t| basis_row(&knu_vec, 3, t, nu)).collect();
+    let av: Vec<Vec<f64>> = vs.iter().map(|&t| basis_row(&knv_vec, 3, t, nv)).collect();
+    let singular = || SolidError::invalid_input(OP, "span-wise interpolation matrix is singular");
+    // u direction: all columns in one elimination (row i holds the nv points of grid row i).
+    let rhs: Vec<Vec<f64>> = (0..nu).map(|i| grid[i].iter().flat_map(|p| [p.x, p.y, p.z]).collect()).collect();
+    let tmp = solve_dense_rows(au, rhs).ok_or_else(singular)?;
+    // v direction: the transposed problem, all rows at once (row j holds the nu points).
+    let rhs: Vec<Vec<f64>> = (0..nv).map(|j| (0..nu).flat_map(|i| [tmp[i][3 * j], tmp[i][3 * j + 1], tmp[i][3 * j + 2]]).collect()).collect();
+    let x = solve_dense_rows(av, rhs).ok_or_else(singular)?;
+    let mut pts: Vec<Vec<Vec3>> =
+        (0..nu).map(|i| (0..nv).map(|j| Vec3::new(x[j][3 * i], x[j][3 * i + 1], x[j][3 * i + 2])).collect()).collect();
+    // Prototype (lattice-deform): a boundary the samples collapse to one point (a pole: a wing tip,
+    // a nose) gets exactly one control point along it. Interpolation leaves its row a rounding
+    // apart, which the kernel's check refuses ("Bad Surf Pole Approximation") and which can fold
+    // the net beside it. The surface moves by at most the spread, under 1e-6 mm; certified after.
+    const POLE_SPREAD: f64 = 1e-6;
+    let collapse = |line: &[Vec3]| -> Option<Vec3> {
+        let n = line.len() as f64;
+        let c = line.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n);
+        line.iter().all(|p| (*p - c).length() <= POLE_SPREAD).then_some(c)
+    };
+    for (gi, ci) in [(0, 0), (nu - 1, nu - 1)] {
+        if let Some(c) = collapse(&grid[gi]) {
+            pts[ci].iter_mut().for_each(|p| *p = c);
+        }
+    }
+    for (gj, cj) in [(0, 0), (nv - 1, nv - 1)] {
+        let col: Vec<Vec3> = grid.iter().map(|r| r[gj]).collect();
+        if let Some(c) = collapse(&col) {
+            pts.iter_mut().for_each(|r| r[cj] = c);
+        }
+    }
+    let net = pts.into_iter().map(|r| r.into_iter().map(|p| p.to_cpoint()).collect()).collect();
+    crate::nurbs::srf_basic::Surface::new(net, 3, 3, knu_vec, knv_vec)
+}
+
+/// [`refit_surface`] span by span (see `source_breaks`), with per-span doubling. Prototype
+/// (lattice-deform): only the spans holding a failing cell are doubled, and only in the direction
+/// that is short of samples there: the error midway between two samples along a sample line of
+/// the other direction is the error of that direction's spacing alone (the fit interpolates
+/// every sample). Where neither midway error is large (the miss is between both lines), both.
+fn refit_surface_spans(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    map: &dyn SpaceMap,
+    tol: f64,
+) -> Result<(Surface, f64)> {
+    let (iu, iv) = source_breaks(k, surface, domain)?;
+    let bu: Vec<f64> = std::iter::once(domain.u_min()).chain(iu).chain([domain.u_max()]).collect();
+    let bv: Vec<f64> = std::iter::once(domain.v_min()).chain(iv).chain([domain.v_max()]).collect();
+    let (mu, mv) = (bu.len() - 1, bv.len() - 1);
+    // Start near the single-span fit's 5 samples, at least 3 intervals (a cubic) per span.
+    let mut pu = vec![4usize.div_ceil(mu).max(3); mu];
+    let mut pv = vec![4usize.div_ceil(mv).max(3); mv];
+    let span_of = |b: &[f64], x: f64| b.windows(2).position(|w| x < w[1]).unwrap_or(b.len() - 2);
+    // A span may double while it stays within its own budget, its direction's, and the grid's
+    // (the certifier's cell cap: as many cells as the old uniform 257 × 257 grid).
+    let budget = |pers: &[usize], i: usize, other: usize| {
+        let n = pers.iter().sum::<usize>() + pers[i];
+        pers[i] * 2 <= MAX_SPAN_SAMPLES - 1 && n < MAX_SURFACE_SAMPLES && (n + 1) * (other + 1) <= MAX_SPAN_SAMPLES * MAX_SPAN_SAMPLES
+    };
+    loop {
+        let (us, knu_vec) = span_params_knots_each(&bu, &pu);
+        let (vs, knv_vec) = span_params_knots_each(&bv, &pv);
+        let mut grid: Vec<Vec<Vec3>> = Vec::with_capacity(us.len());
+        for &u in &us {
+            let mut row = Vec::with_capacity(vs.len());
+            for &v in &vs {
+                let p = surface.evaluate_point(k, Point2::new(u, v))?;
+                row.push(map.map_point(k, p)?);
+            }
+            grid.push(row);
+        }
+        let nurb = interp_dense(&grid, &us, &vs, knu_vec, knv_vec)?;
+        let candidate = Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)));
+        // jamnut's sampled check, per span: where the fit's error sampled midway between its
+        // samples already uses more than `SAMPLED_FIT_SHARE` of `tol`, those spans are doubled
+        // before any proof is tried. Proving a fit that close to `tol` costs far more cells, and
+        // a fit within the share leaves room for the edges and trims. Off with
+        // `SC_DEFORM_SAMPLED=0`.
+        if std::env::var("SC_DEFORM_SAMPLED").map_or(true, |v| v != "0") {
+            let big = SAMPLED_FIT_SHARE * tol;
+            let err_at = |u: f64, v: f64| -> Result<f64> {
+                let want = map.map_point(k, surface.evaluate_point(k, Point2::new(u, v))?)?;
+                let got = candidate.evaluate_point(k, Point2::new(u, v))?;
+                Ok((got - want).length())
+            };
+            let (mut su, mut sv) = (vec![false; mu], vec![false; mv]);
+            let mut worst = 0.0_f64;
+            for pu_ in us.windows(2) {
+                let &[ua, ub] = pu_ else { continue };
+                let um = 0.5 * (ua + ub);
+                let iu_ = span_of(&bu, um);
+                for pv_ in vs.windows(2) {
+                    let &[va, vb] = pv_ else { continue };
+                    let vm = 0.5 * (va + vb);
+                    let iv_ = span_of(&bv, vm);
+                    let (e_u, e_v, e_c) = (err_at(um, va)?, err_at(ua, vm)?, err_at(um, vm)?);
+                    worst = worst.max(e_u).max(e_v).max(e_c);
+                    if e_u > big {
+                        su[iu_] = true;
+                    }
+                    if e_v > big {
+                        sv[iv_] = true;
+                    }
+                    if e_c > big && e_u <= big && e_v <= big {
+                        su[iu_] = true;
+                        sv[iv_] = true;
+                    }
+                }
+            }
+            let mut grew = false;
+            for i in 0..mu {
+                if su[i] && budget(&pu, i, pv.iter().sum()) {
+                    pu[i] *= 2;
+                    grew = true;
+                }
+            }
+            for i in 0..mv {
+                if sv[i] && budget(&pv, i, pu.iter().sum()) {
+                    pv[i] *= 2;
+                    grew = true;
+                }
+            }
+            if grew {
+                if diag() {
+                    eprintln!(
+                        "[diag] refit_surface_spans grid {}x{} tol {tol:.1e}: sampled error {worst:.3e} > {big:.3e}, refined before proving",
+                        us.len(),
+                        vs.len()
+                    );
+                }
+                continue;
+            }
+        }
+        let outcome = certify_surface_fit(k, surface, &candidate, &us, &vs, map, tol)?;
+        if diag() {
+            let o = match &outcome {
+                CertOutcome::Certified(b) => format!("certified bound {b:.3e}"),
+                CertOutcome::NeedsRefine { .. } => "needs refine".into(),
+                CertOutcome::FailedCells(c) => format!("{} failing cell(s)", c.len()),
+                CertOutcome::Uncertifiable => "UNCERTIFIABLE".into(),
+            };
+            eprintln!(
+                "[diag] refit_surface_spans spans {mu}x{mv} per-span u{pu:?} v{pv:?} grid {}x{} tol {tol:.1e}: {o}",
+                us.len(),
+                vs.len()
+            );
+        }
+        // Spans to double, per direction.
+        let (mut su, mut sv) = (vec![false; mu], vec![false; mv]);
+        match outcome {
+            CertOutcome::Certified(bound) => return Ok((candidate, bound)),
+            CertOutcome::NeedsRefine { refine_u, refine_v } => {
+                su.fill(refine_u);
+                sv.fill(refine_v);
+            }
+            CertOutcome::FailedCells(cells) => {
+                let err_at = |u: f64, v: f64| -> Result<f64> {
+                    let want = map.map_point(k, surface.evaluate_point(k, Point2::new(u, v))?)?;
+                    let got = candidate.evaluate_point(k, Point2::new(u, v))?;
+                    Ok((got - want).length())
+                };
+                let bracket = |s: &[f64], x: f64| {
+                    let i = s.windows(2).position(|w| x <= w[1]).unwrap_or(s.len() - 2);
+                    (s[i], s[i + 1])
+                };
+                // At most a few cells per span pair are probed: the verdict is per span anyway.
+                let mut probed = vec![0u8; mu * mv];
+                for [ua, ub, va, vb] in cells {
+                    let (um, vm) = (0.5 * (ua + ub), 0.5 * (va + vb));
+                    let pair = span_of(&bu, um) * mv + span_of(&bv, vm);
+                    if probed[pair] >= 8 {
+                        continue;
+                    }
+                    probed[pair] += 1;
+                    let (u0, u1) = bracket(&us, um);
+                    let (v0, v1) = bracket(&vs, vm);
+                    let mu_ = 0.5 * (u0 + u1);
+                    let mv_ = 0.5 * (v0 + v1);
+                    let e_u = err_at(mu_, v0)?.max(err_at(mu_, v1)?);
+                    let e_v = err_at(u0, mv_)?.max(err_at(u1, mv_)?);
+                    let (iu_, iv_) = (span_of(&bu, um), span_of(&bv, vm));
+                    let big = 0.25 * tol;
+                    if diag() && probed[pair] == 1 {
+                        eprintln!("[diag]   failing cell u[{ua:.4},{ub:.4}] v[{va:.4},{vb:.4}]: midway err along u {e_u:.2e}, along v {e_v:.2e}");
+                    }
+                    match (e_u > big, e_v > big) {
+                        (true, false) => su[iu_] = true,
+                        (false, true) => sv[iv_] = true,
+                        _ => {
+                            su[iu_] = true;
+                            sv[iv_] = true;
+                        }
+                    }
+                }
+            }
+            CertOutcome::Uncertifiable => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "surface deformation fit could not be certified over its UV cells",
+                ));
+            }
+        }
+        let mut grew = false;
+        for i in 0..mu {
+            if su[i] && budget(&pu, i, pv.iter().sum()) {
+                pu[i] *= 2;
+                grew = true;
+            }
+        }
+        for i in 0..mv {
+            if sv[i] && budget(&pv, i, pu.iter().sum()) {
+                pv[i] *= 2;
+                grew = true;
+            }
+        }
+        if !grew {
+            return Err(SolidError::invalid_input(
+                OP,
+                "surface deformation fit exceeded sample budget before reaching certified tolerance",
+            ));
+        }
+    }
+}
+
+/// Prototype (lattice-deform): a procedural blend `S` prepared as its certified net `N`, and
+/// what that costs: `|Φ(S) − Φ(N)| ≤ L·b`, with `b` the net's bound and `L` an upper bound of
+/// `‖J_Φ‖₂` over the net's control hull grown by `b` (it holds `S` and `N` and is convex, so
+/// the segment between them stays inside). `‖J‖₂ ≤ √(‖J‖₁‖J‖∞)` of the entrywise magnitudes.
+fn blend_net_cost<'a>(
+    k: &Kernel,
+    orig: &'a Surface,
+    map: &dyn SpaceMap,
+) -> Result<Option<(PreparedSurface<'a>, f64)>> {
+    let Some((prep, b)) = PreparedSurface::of_blend_net(k, orig)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::ProceduralBlend(pb) = orig.kind_with_nurb(k)? else {
+        return Ok(None);
+    };
+    let Some(nurb) = pb.net().gw_nurb() else {
+        return Ok(None);
+    };
+    let mut bx: Box3 = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    for row in nurb.rows() {
+        for q in row {
+            let w = if q.w == NOW { 1.0 } else { q.w };
+            if !(w > 0.0) {
+                return Ok(None);
+            }
+            for (d, c) in [q.x / w, q.y / w, q.z / w].into_iter().enumerate() {
+                bx[d].0 = bx[d].0.min(c);
+                bx[d].1 = bx[d].1.max(c);
+            }
+        }
+    }
+    let grow = 2.0 * b + 1e-9 * bx.iter().map(|(l, h)| l.abs().max(h.abs())).fold(1.0, f64::max);
+    for d in &mut bx {
+        *d = (d.0 - grow, d.1 + grow);
+    }
+    let Some((jac, _)) = map.enclose_jet(k, bx)? else {
+        return Ok(None);
+    };
+    let mag = |r: usize, c: usize| jac[r][c].0.abs().max(jac[r][c].1.abs());
+    let n_inf = (0..3).map(|r| (0..3).map(|c| mag(r, c)).sum::<f64>()).fold(0.0, f64::max);
+    let n_one = (0..3).map(|c| (0..3).map(|r| mag(r, c)).sum::<f64>()).fold(0.0, f64::max);
+    let l = round_up((n_inf * n_one).sqrt() * (1.0 + 1e-12));
+    let cost = round_up(l * b);
+    if diag() {
+        eprintln!("[diag]   blend: net bound {b:.3e}, L {l:.4} -> cost {cost:.3e}");
+    }
+    Ok(Some((prep, cost)))
 }
 
 /// The image of a face ruled along a direction the map keeps straight
@@ -1472,8 +2247,14 @@ fn piece_params(
 enum CertOutcome {
     Certified(f64),
     NeedsRefine { refine_u: bool, refine_v: bool },
+    /// Prototype (lattice-deform): the surface cells (u0, u1, v0, v1) whose error is real or whose
+    /// bound stayed loose at the deepest split, at most `MAX_FAIL_CELLS` of them.
+    FailedCells(Vec<[f64; 4]>),
     Uncertifiable,
 }
+
+/// Most failing cells [`certify_surface_fit`] collects before it stops.
+const MAX_FAIL_CELLS: usize = 4096;
 
 /// The largest distance between `fitted` and `Φ(orig)` at nine points inside each UV cell of
 /// `us × vs` (a third of the way across it and its middle, each way): where the fit strays
@@ -1515,14 +2296,63 @@ fn certify_surface_fit(
     us: &[f64],
     vs: &[f64],
     map: &dyn SpaceMap,
-    tol: f64,
+    tol_full: f64,
 ) -> Result<CertOutcome> {
-    let Some(orig_prep) = PreparedSurface::of(k, orig)? else {
-        return Ok(CertOutcome::Uncertifiable);
+    // `extra`: what certifying against a stand-in for the source costs (see `blend_net_cost`).
+    let (orig_prep, extra) = match PreparedSurface::of(k, orig)? {
+        Some(p) => (p, 0.0),
+        None => match blend_net_cost(k, orig, map)? {
+            Some(pe) => pe,
+            None => {
+                if diag() {
+                    eprintln!("[diag]   source surface has no PreparedSurface (definition bound or procedural)");
+                }
+                return Ok(CertOutcome::Uncertifiable);
+            }
+        },
     };
+    let tol = tol_full - extra;
+    if !(tol > 0.0) {
+        if diag() {
+            eprintln!("[diag]   blend net cost {extra:.3e} uses up the tolerance {tol_full:.3e}");
+        }
+        return Ok(CertOutcome::Uncertifiable);
+    }
     let Some(fit_prep) = PreparedSurface::of(k, fitted)? else {
         return Ok(CertOutcome::Uncertifiable);
     };
+    if diag() {
+        if let PreparedSurface::Nurbs { form_slack, nurbs, .. } = &orig_prep {
+            let distinct = |k: &[f64]| {
+                let mut d: Vec<f64> = Vec::new();
+                for &x in k {
+                    if d.last().is_none_or(|&l| (x - l).abs() > 1e-12) {
+                        d.push(x);
+                    }
+                }
+                d.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(",")
+            };
+            eprintln!(
+                "[diag]   source form_slack {form_slack:.3e}; degree {}x{}; u knots [{}]; v knots [{}]",
+                nurbs.p,
+                nurbs.q,
+                distinct(&nurbs.u),
+                distinct(&nurbs.v)
+            );
+        }
+    }
+    let mut d_max_depth_fail = 0usize;
+    let mut d_best_failing = f64::INFINITY;
+    let mut d_worst_mid_err = 0.0_f64;
+    let mut d_worst_first = 0.0_f64;
+    let mut d_worst_second = 0.0_f64;
+    let mut d_split_depth = [0usize; 12];
+    let mut d_split_v = [0usize; 10];
+    let mut d_split_u = [0usize; 8];
+    let mut d_split_why = [0usize; 3]; // [first finite & second inf, both finite, first inf]
+    let mut d_sample: Vec<String> = Vec::new();
+    let (d_u0, d_u1) = (us[0], us[us.len() - 1]);
+    let (d_v0, d_v1) = (vs[0], vs[vs.len() - 1]);
     let mut work: Vec<(f64, f64, f64, f64, usize)> = Vec::new();
     for pu in us.windows(2) {
         let &[ua, ub] = pu else { continue };
@@ -1535,9 +2365,10 @@ fn certify_surface_fit(
     let mut worst = 0.0_f64;
     let mut inspected: usize = 0;
     let mut any_uncertified = false;
-    // A finer fit starts from more cells, so its budget grows with them: under a fixed cap,
-    // refining a fit that is already within `tol` only exhausts the cap sooner.
-    let cap = MAX_CERT_SURFACE_CELLS.max(work.len().saturating_mul(CERT_CELLS_PER_START_CELL));
+    let mut fails: Vec<[f64; 4]> = Vec::new();
+    // jamnut: a finer fit starts from more cells, so its budget grows with them: under a fixed
+    // cap, refining a fit that is already within `tol` only exhausts the cap sooner.
+    let cap = max_cells().max(work.len().saturating_mul(CERT_CELLS_PER_START_CELL));
 
     // The shallowest depth any cell has passed at so far. Neighbouring cells of one fit need
     // about the same depth, so a cell shallower than that is quartered without trying it:
@@ -1546,15 +2377,14 @@ fn certify_surface_fit(
     // Once the third-order bound has passed a cell of this fit, the first-order one (which
     // passes only where the fit's curvature is next to nothing) is no longer tried first.
     let mut third_passes = false;
+    // lattice-deform: a map without third derivatives says so on its first cell; the third-order
+    // try, which evaluates both surfaces' third jets before asking the map, is not repeated.
+    let mut no_third = false;
 
     while let Some((ua, ub, va, vb, depth)) = work.pop() {
         k.check_cancelled(OP)?;
         let um = 0.5 * (ua + ub);
         let vm = 0.5 * (va + vb);
-        if passed_from.is_some_and(|d| depth < d) {
-            push_quarters(&mut work, ua, ub, va, vb, um, vm, depth);
-            continue;
-        }
         inspected += 1;
         if inspected > cap {
             any_uncertified = true;
@@ -1580,31 +2410,57 @@ fn certify_surface_fit(
             return Ok(CertOutcome::Uncertifiable);
         };
         let err_mid = v3_sub(fit_mid.p, box_to_v3(phi_mid_box));
-        // If even the midpoint error is already proved above `tol`, stop certifying and refine.
+        if diag() {
+            d_worst_mid_err = d_worst_mid_err.max(v3_norm_upper(err_mid));
+        }
+        // If even the midpoint error is already proved above `tol`, the fit is wrong there:
+        // the cell is collected for refinement (lattice-deform: per span, not the whole grid).
         if v3_norm_lower(err_mid) > tol {
-            return Ok(CertOutcome::NeedsRefine {
-                refine_u: true,
-                refine_v: true,
-            });
+            if diag() {
+                eprintln!(
+                    "[diag]   REAL FIT ERROR: midpoint error >= {:.3e} at depth {depth} cell u[{ua:.4},{ub:.4}] v[{va:.4},{vb:.4}]",
+                    v3_norm_lower(err_mid)
+                );
+            }
+            fails.push([ua, ub, va, vb]);
+            if fails.len() >= MAX_FAIL_CELLS {
+                break;
+            }
+            continue;
+        }
+        // jamnut: neighbouring cells of one fit need about the same depth, so a cell shallower
+        // than the shallowest that has passed is quartered without trying its bounds. Only
+        // after its midpoint check (lattice-deform): a cell whose midpoint error is real is
+        // collected as it is, so span refinement sees where the fit is wrong. And only once
+        // the third-order bound passes (lattice-deform): with the second-order one the first
+        // depth passed is often deeper than its neighbours need, and the skip never tries the
+        // shallower cells that would pass (3x the cells for a lattice-twisted hole).
+        if third_passes && passed_from.is_some_and(|d| depth < d) {
+            push_quarters(&mut work, ua, ub, va, vb, um, vm, depth);
+            continue;
         }
 
         let u_ivl = Ivl::new(ua, ub);
         let v_ivl = Ivl::new(va, vb);
-        let first_order = if third_passes {
-            f64::INFINITY
-        } else {
+        // The first-order (mean value) bound; `None` where a surface has no jet over the cell.
+        let first_order_of = || -> Result<Option<f64>> {
             let Some(orig_cell) = orig_prep.jet_ivl(u_ivl, v_ivl, 1)? else {
-                return Ok(CertOutcome::Uncertifiable);
+                return Ok(None);
             };
             let Some(fit_cell) = fit_prep.jet_ivl(u_ivl, v_ivl, 1)? else {
-                return Ok(CertOutcome::Uncertifiable);
+                return Ok(None);
             };
-            let cell_box = [
-                (orig_cell.p.x.lo, orig_cell.p.x.hi),
-                (orig_cell.p.y.lo, orig_cell.p.y.hi),
-                (orig_cell.p.z.lo, orig_cell.p.z.hi),
-            ];
-            if let Some((jac, slack)) = map.enclose_jet(k, cell_box)? {
+            // lattice-deform: the cell's box met with its centred form, much tighter on a
+            // curved source than the plain enclosure.
+            let cell_box = centred_cell_box(
+                orig_mid.p,
+                orig_cell.p,
+                orig_cell.su,
+                orig_cell.sv,
+                u_ivl - Ivl::from(um),
+                v_ivl - Ivl::from(vm),
+            );
+            Ok(Some(if let Some((jac, slack)) = map.enclose_jet(k, cell_box)? {
                 let du = u_ivl - Ivl::from(um);
                 let dv = v_ivl - Ivl::from(vm);
                 let dphi_du = mat_mul_v3(jac, orig_cell.su);
@@ -1615,27 +2471,10 @@ fn certify_surface_fit(
                 v3_norm_upper(total)
             } else {
                 f64::INFINITY
-            }
+            }))
         };
-        // A cell the first-order bound certifies keeps that bound; only where it fails is
-        // the third-order bound tried, or the second-order one for a map without third
-        // derivatives.
-        let bound = if first_order <= tol {
-            first_order
-        } else if let Some(third) = surface_cell_taylor3_bound(
-            k,
-            &orig_prep,
-            &fit_prep,
-            map,
-            (um, vm),
-            (u_ivl, v_ivl),
-            err_mid,
-            p_mid_box,
-        )? {
-            third_passes |= third <= tol;
-            first_order.min(third)
-        } else {
-            first_order.min(surface_cell_taylor_bound(
+        let second_order_of = || {
+            surface_cell_taylor_bound(
                 k,
                 &orig_prep,
                 &fit_prep,
@@ -1644,8 +2483,62 @@ fn certify_surface_fit(
                 (u_ivl, v_ivl),
                 err_mid,
                 p_mid_box,
-            )?)
+            )
         };
+        let first_order = if third_passes {
+            f64::INFINITY
+        } else {
+            let Some(b) = first_order_of()? else {
+                return Ok(CertOutcome::Uncertifiable);
+            };
+            b
+        };
+        // A cell the first-order bound certifies keeps that bound; only where it fails is
+        // the third-order bound tried, or the second-order one for a map without third
+        // derivatives, or where the third-order one cannot be formed (lattice-deform: a cell
+        // across a knot line where the source is less smooth than third order needs, such as a
+        // blend net's, encloses its third partials as unbounded).
+        let mut higher = if first_order <= tol {
+            f64::INFINITY
+        } else if let Some(third) = if no_third {
+            None
+        } else {
+            let t = surface_cell_taylor3_bound(
+                k,
+                &orig_prep,
+                &fit_prep,
+                map,
+                (um, vm),
+                (u_ivl, v_ivl),
+                err_mid,
+                p_mid_box,
+            )?;
+            no_third = t.is_none();
+            t
+        } {
+            third_passes |= third <= tol;
+            if third.is_finite() {
+                third
+            } else {
+                second_order_of()?
+            }
+        } else {
+            second_order_of()?
+        };
+        // lattice-deform: once the third-order bound has passed elsewhere the first-order one is
+        // skipped (jamnut), but where the higher-order bound then fails it is still tried, with
+        // the second-order one: else such a cell could never pass.
+        let mut first_order = first_order;
+        if third_passes && first_order.is_infinite() && higher > tol {
+            let Some(b) = first_order_of()? else {
+                return Ok(CertOutcome::Uncertifiable);
+            };
+            first_order = b;
+            if first_order > tol {
+                higher = higher.min(second_order_of()?);
+            }
+        }
+        let bound = first_order.min(higher);
 
         if bound <= tol {
             worst = worst.max(bound);
@@ -1653,21 +2546,58 @@ fn certify_surface_fit(
             continue;
         }
         if depth >= MAX_CERT_DEPTH {
-            return Ok(CertOutcome::NeedsRefine {
-                refine_u: true,
-                refine_v: true,
-            });
+            if diag() {
+                d_max_depth_fail += 1;
+                d_best_failing = d_best_failing.min(bound);
+                d_worst_first = d_worst_first.max(first_order);
+                d_worst_second = d_worst_second.max(higher);
+                eprintln!(
+                    "[diag]   LOOSE BOUND at max depth: cell u[{ua:.6},{ub:.6}] v[{va:.6},{vb:.6}] mid err <= {:.3e}, 1st-order {first_order:.3e}, higher-order {higher:.3e}",
+                    v3_norm_upper(err_mid)
+                );
+            }
+            fails.push([ua, ub, va, vb]);
+            if fails.len() >= MAX_FAIL_CELLS {
+                break;
+            }
+            continue;
+        }
+        if diag() {
+            d_split_depth[depth.min(11)] += 1;
+            d_split_v[(((vm - d_v0) / (d_v1 - d_v0) * 10.0) as usize).min(9)] += 1;
+            d_split_u[(((um - d_u0) / (d_u1 - d_u0) * 8.0) as usize).min(7)] += 1;
+            let w = if first_order.is_infinite() { 2 } else if higher.is_finite() { 1 } else { 0 };
+            d_split_why[w] += 1;
+            if d_sample.len() < 4 && (vm - d_v0) / (d_v1 - d_v0) > 0.45 && (vm - d_v0) / (d_v1 - d_v0) < 0.6 {
+                d_sample.push(format!(
+                    "d{depth} u[{ua:.5},{ub:.5}] v[{va:.5},{vb:.5}] mid {:.2e} 1st {first_order:.2e} higher {higher:.2e}",
+                    v3_norm_upper(err_mid)
+                ));
+            }
         }
         push_quarters(&mut work, ua, ub, va, vb, um, vm, depth);
     }
 
+    if diag() {
+        eprintln!("[diag]   splits by depth {d_split_depth:?}");
+        eprintln!("[diag]   splits by v decile {d_split_v:?}  by u octant {d_split_u:?}  why [higher-inf, both, 1st-inf] {d_split_why:?}");
+        for l in &d_sample {
+            eprintln!("[diag]   deep split: {l}");
+        }
+        eprintln!(
+            "[diag]   cells inspected {inspected} (cap {cap}), cap hit {any_uncertified}, worst mid err {d_worst_mid_err:.3e}, max-depth fails {d_max_depth_fail} best {d_best_failing:.3e} 1st {d_worst_first:.3e} higher {d_worst_second:.3e}"
+        );
+    }
     if any_uncertified {
         return Ok(CertOutcome::NeedsRefine {
             refine_u: true,
             refine_v: true,
         });
     }
-    Ok(CertOutcome::Certified(worst))
+    if !fails.is_empty() {
+        return Ok(CertOutcome::FailedCells(fails));
+    }
+    Ok(CertOutcome::Certified(round_up(worst + extra)))
 }
 
 /// Second-order (Taylor) bound on `|fitted - Φ∘orig|` over one UV cell, for a map that
@@ -1703,11 +2633,14 @@ fn surface_cell_taylor_bound(
     ) else {
         return Ok(f64::INFINITY);
     };
-    let cell_box = [
-        (orig_cell.p.x.lo, orig_cell.p.x.hi),
-        (orig_cell.p.y.lo, orig_cell.p.y.hi),
-        (orig_cell.p.z.lo, orig_cell.p.z.hi),
-    ];
+    let cell_box = centred_cell_box(
+        orig_mid.p,
+        orig_cell.p,
+        orig_cell.su,
+        orig_cell.sv,
+        u_ivl - u_mid,
+        v_ivl - v_mid,
+    );
     let Some((jac, hess)) = map.enclose_second_jet(k, cell_box)? else {
         return Ok(f64::INFINITY);
     };
@@ -1732,7 +2665,28 @@ fn surface_cell_taylor_bound(
         v3_add(v3_scale(e_uu, half * ivl_sqr(du)), v3_scale(e_uv, du * dv)),
         v3_scale(e_vv, half * ivl_sqr(dv)),
     );
-    Ok(v3_norm_upper(v3_add(err_mid, v3_add(linear, quadratic))))
+    let total = v3_norm_upper(v3_add(err_mid, v3_add(linear, quadratic)));
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let rel = (vm - 0.0).abs();
+        if diag() && total > 2.5e-3 && rel > 0.45 && rel < 0.55 && N.fetch_add(1, Ordering::Relaxed) < 3 {
+            let w = |x: V3<Ivl>| v3_norm_upper(x);
+            let hu = hess_apply(&hess, orig_cell.su, orig_cell.su);
+            let js = mat_mul_v3(jac, orig_cell.suu);
+            eprintln!(
+                "[diag]   taylor cell u {u_ivl:?} v {v_ivl:?}: total {total:.2e} = mid {:.2e} + lin {:.2e} (|e_u| {:.2e} |e_v| {:.2e}) + quad {:.2e} (|e_uu| {:.2e} |e_uv| {:.2e} |e_vv| {:.2e}); |F_uu| {:.2e} |H(Su,Su)| {:.2e} |J Suu| {:.2e} |Su| {:.2e} |Suu| {:.2e}",
+                w(err_mid), w(linear), w(e_u), w(e_v), w(quadratic), w(e_uu), w(e_uv), w(e_vv),
+                w(fit_cell.suu), w(hu), w(js), w(orig_cell.su), w(orig_cell.suu)
+            );
+            let wid = |x: V3<Ivl>| [x.x.hi - x.x.lo, x.y.hi - x.y.lo, x.z.hi - x.z.lo];
+            eprintln!(
+                "[diag]     widths: F_uu {:?} H(Su,Su) {:?} J·Suu {:?} Suu {:?} Su {:?}; J[0][0] {:?} H[0][0][0] {:?} cell_box {:?}",
+                wid(fit_cell.suu), wid(hu), wid(js), wid(orig_cell.suu), wid(orig_cell.su), jac[0][0], hess[0][0][0], cell_box
+            );
+        }
+    }
+    Ok(total)
 }
 
 /// Third-order (Taylor) bound on `|fitted - Φ∘orig|` over one UV cell, for a map that gives
@@ -1897,6 +2851,24 @@ fn curve_span_taylor_bound(
     Ok(v3_norm_upper(total))
 }
 
+/// Prototype (lattice-deform): the points of a surface over a cell, enclosed as the plain
+/// interval evaluation `p_cell` intersected with the mean-value form
+/// `p(m) + S_u(cell)·(u − u_m) + S_v(cell)·(v − v_m)` (componentwise mean value theorem on the
+/// convex cell). A rational surface's plain enclosure is several times wider than the cell's
+/// image; the centred one is not. `SC_DEFORM_CENTRED_BOX=0` keeps the plain box.
+fn centred_cell_box(p_mid: V3<Ivl>, p_cell: V3<Ivl>, su: V3<Ivl>, sv: V3<Ivl>, du: Ivl, dv: Ivl) -> Box3 {
+    let plain = [(p_cell.x.lo, p_cell.x.hi), (p_cell.y.lo, p_cell.y.hi), (p_cell.z.lo, p_cell.z.hi)];
+    if std::env::var("SC_DEFORM_CENTRED_BOX").is_ok_and(|v| v == "0") {
+        return plain;
+    }
+    let c = v3_add(p_mid, v3_add(v3_scale(su, du), v3_scale(sv, dv)));
+    let cen = [(c.x.lo, c.x.hi), (c.y.lo, c.y.hi), (c.z.lo, c.z.hi)];
+    std::array::from_fn(|r| {
+        let (lo, hi) = (plain[r].0.max(cen[r].0), plain[r].1.min(cen[r].1));
+        if lo <= hi && lo.is_finite() && hi.is_finite() { (lo, hi) } else { plain[r] }
+    })
+}
+
 /// `H(a, b)`: row `r` is `Σ_jk H[r][j][k] a_j b_k`.
 fn hess_apply(h: &Hessian3, a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
     let row = |m: [[(f64, f64); 3]; 3]| {
@@ -1961,6 +2933,12 @@ fn refit_curve(
     map: &dyn SpaceMap,
     tol: f64,
 ) -> Result<(Curve, f64)> {
+    // Prototype (lattice-deform): fit span by span; `SC_DEFORM_SPANS=0` restores the pieced fit.
+    if std::env::var("SC_DEFORM_SPANS").map_or(true, |v| v != "0")
+        && std::env::var("SC_DEFORM_CURVE_SPANS").map_or(true, |v| v != "0")
+    {
+        return refit_curve_spans(k, curve, interval, start_pt, end_pt, map, tol);
+    }
     let ends = (start_pt, end_pt);
     let (fit, bound, _) = refit_curve_from(k, curve, interval, ends, map, tol, 9)?;
     Ok((fit, bound))
@@ -2042,7 +3020,7 @@ fn refit_curve_from(
 
         match certify_curve_fit(k, curve, &candidate, &ts, map, tol)? {
             CertOutcome::Certified(bound) => return Ok((candidate, bound, nt)),
-            CertOutcome::NeedsRefine { .. } => {
+            CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => {
                 if nt >= MAX_SAMPLES {
                     return Err(SolidError::invalid_input(
                         OP,
@@ -2056,6 +3034,104 @@ fn refit_curve_from(
                     OP,
                     "edge curve deformation fit could not be certified",
                 ));
+            }
+        }
+    }
+}
+
+/// The source curve's interior knot values in `(t0, t1)` where it is at most C¹ (multiplicity
+/// at least degree − 1): the quarter-arc joins of a circle. Empty for a line or smooth curve.
+fn curve_breaks(k: &Kernel, curve: &Curve, t0: f64, t1: f64) -> Vec<f64> {
+    let Ok(p) = curve.degree() else { return Vec::new() };
+    let ivl = Extent1d::from_min_max(t0, t1);
+    let Ok((knots, mults)) = curve.knots(k, Some(&ivl)) else { return Vec::new() };
+    let eps = 1e-9 * (t1 - t0).abs().max(1.0);
+    let out: Vec<f64> = knots
+        .iter()
+        .zip(&mults)
+        .filter(|&(&x, &m)| x > t0 + eps && x < t1 - eps && m + 1 >= p)
+        .map(|(&x, _)| x)
+        .collect();
+    if out.len() > 32 {
+        Vec::new()
+    } else {
+        out
+    }
+}
+
+/// [`refit_curve`] span by span between [`curve_breaks`], C¹ double knots at the joints
+/// (see `span_params_knots`), dense collocation, per-span doubling up to `MAX_CURVE_SPAN_SAMPLES`.
+fn refit_curve_spans(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    start_pt: Option<Point3>,
+    end_pt: Option<Point3>,
+    map: &dyn SpaceMap,
+    tol: f64,
+) -> Result<(Curve, f64)> {
+    use crate::nurbs::crv_fit::p1::FitPoint;
+    let (t0, t1) = (interval.min(), interval.max());
+    let b: Vec<f64> = std::iter::once(t0).chain(curve_breaks(k, curve, t0, t1)).chain([t1]).collect();
+    let m = b.len() - 1;
+    let mut per = 8usize.div_ceil(m).max(3);
+    loop {
+        let (ts, knots) = span_params_knots(&b, per);
+        let n = ts.len();
+        let mut rhs: Vec<[f64; 3]> = Vec::with_capacity(n);
+        for (idx, &t) in ts.iter().enumerate() {
+            let p = match (idx, start_pt, end_pt) {
+                (0, Some(p), _) => p,
+                (i, _, Some(p)) if i + 1 == n => p,
+                _ => map.map_point(k, curve.evaluate_point(k, t)?)?,
+            };
+            rhs.push([p.x, p.y, p.z]);
+        }
+        let a: Vec<Vec<f64>> = ts.iter().map(|&t| basis_row(&knots, 3, t, n)).collect();
+        let x = solve_dense(a, rhs)
+            .ok_or_else(|| SolidError::invalid_input(OP, "span-wise curve interpolation matrix is singular"))?;
+        let cpts = x.into_iter().map(|p| Vec3::new(p[0], p[1], p[2]).to_cpoint()).collect();
+        let nurb = NurbCurve::new(cpts, 3, knots)?;
+        let candidate = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)));
+        // As for surfaces (jamnut's sampled check): a fit whose error sampled between its
+        // samples uses more than `SAMPLED_FIT_SHARE` of `tol` is refined before it is proved.
+        if m * per * 2 < MAX_CURVE_SPAN_SAMPLES && std::env::var("SC_DEFORM_SAMPLED").map_or(true, |v| v != "0") {
+            let mut worst = 0.0_f64;
+            for w in ts.windows(2) {
+                for f in [0.25, 0.5, 0.75] {
+                    let t = w[0] + f * (w[1] - w[0]);
+                    let want = map.map_point(k, curve.evaluate_point(k, t)?)?;
+                    worst = worst.max((candidate.evaluate_point(k, t)? - want).length());
+                }
+            }
+            if worst > SAMPLED_FIT_SHARE * tol {
+                if diag() {
+                    eprintln!("[diag] refit_curve_spans spans {m} per-span {per}: sampled error {worst:.3e}, refined before proving");
+                }
+                per *= 2;
+                continue;
+            }
+        }
+        let outcome = certify_curve_fit(k, curve, &candidate, &ts, map, tol)?;
+        if diag() {
+            let o = match &outcome {
+                CertOutcome::Certified(b) => format!("certified bound {b:.3e}"),
+                CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => "needs refine".into(),
+                CertOutcome::Uncertifiable => "UNCERTIFIABLE".into(),
+            };
+            eprintln!("[diag] refit_curve_spans spans {m} per-span {per} samples {n} tol {tol:.1e}: {o}");
+        }
+        match outcome {
+            CertOutcome::Certified(bound) => return Ok((candidate, bound)),
+            CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) if m * per * 2 < MAX_CURVE_SPAN_SAMPLES => per *= 2,
+            CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "edge curve deformation fit exceeded sample budget before reaching certified tolerance",
+                ));
+            }
+            CertOutcome::Uncertifiable => {
+                return Err(SolidError::invalid_input(OP, "edge curve deformation fit could not be certified"));
             }
         }
     }
@@ -2079,11 +3155,19 @@ fn certify_curve_fit(
 
     let mut worst = 0.0_f64;
     let mut inspected: usize = 0;
+    // lattice-deform, after jamnut's surface cap: a finer fit starts from more spans, so its
+    // budget grows with them. Under a fixed cap, refining a fit whose bounds only need
+    // smaller spans (a source enclosure loose across a twist's end plane) exhausts it sooner.
+    let cap = MAX_CERT_CURVE_SPANS.max(work.len().saturating_mul(CERT_SPANS_PER_START_SPAN));
+    let (mut d_mid, mut d_slack, mut d_first) = (0.0_f64, 0.0_f64, 0.0_f64);
 
     while let Some((ta, tb, depth)) = work.pop() {
         k.check_cancelled(OP)?;
         inspected += 1;
-        if inspected > MAX_CERT_CURVE_SPANS {
+        if inspected > cap {
+            if diag() {
+                eprintln!("[diag]   curve span cap {cap} hit; worst so far {worst:.3e}; max mid err {d_mid:.3e} max slack {d_slack:.3e} max 1st {d_first:.3e}; curve {}", curve_summary(orig, ts));
+            }
             return Ok(CertOutcome::NeedsRefine {
                 refine_u: true,
                 refine_v: false,
@@ -2112,6 +3196,9 @@ fn certify_curve_fit(
         };
         let err_mid = v3_sub(fit_mid, box_to_v3(phi_mid_box));
         if v3_norm_lower(err_mid) > tol {
+            if diag() {
+                eprintln!("[diag]   curve REAL FIT ERROR >= {:.3e} at t [{ta:.6},{tb:.6}] (depth {depth}); curve {}", v3_norm_lower(err_mid), curve_summary(orig, ts));
+            }
             return Ok(CertOutcome::NeedsRefine {
                 refine_u: true,
                 refine_v: false,
@@ -2135,6 +3222,11 @@ fn certify_curve_fit(
             let dphi_dt = mat_mul_v3(jac, orig_dp);
             let rem = v3_scale(v3_sub(fit_dp, dphi_dt), dt);
             let total = v3_add(v3_add(err_mid, rem), box_to_v3(slack));
+            if diag() {
+                d_mid = d_mid.max(v3_norm_upper(err_mid));
+                d_slack = d_slack.max(slack.iter().map(|(l, h)| l.abs().max(h.abs())).fold(0.0, f64::max));
+                d_first = d_first.max(v3_norm_upper(total));
+            }
             v3_norm_upper(total)
         } else {
             f64::INFINITY
@@ -2159,6 +3251,9 @@ fn certify_curve_fit(
             continue;
         }
         if depth >= MAX_CERT_DEPTH {
+            if diag() {
+                eprintln!("[diag]   curve LOOSE BOUND {bound:.3e} (1st {first_order:.3e}, mid {:.3e}) at t [{ta:.8},{tb:.8}]; |C'| <= {:.3e}; curve {}", v3_norm_upper(err_mid), v3_norm_upper(orig_dp), curve_summary(orig, ts));
+            }
             return Ok(CertOutcome::NeedsRefine {
                 refine_u: true,
                 refine_v: false,
@@ -2169,6 +3264,20 @@ fn certify_curve_fit(
     }
 
     Ok(CertOutcome::Certified(worst))
+}
+
+/// Diagnostic: a curve's kind, its fitted range and, for a spline, its degree and knots.
+fn curve_summary(c: &Curve, ts: &[f64]) -> String {
+    let kind = format!("{:?}", c.kind());
+    let head: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
+    let mut s = format!("{head} t[{:.6},{:.6}]", ts.first().copied().unwrap_or(0.0), ts.last().copied().unwrap_or(0.0));
+    if let CurveKind::BSpline(b) = c.clone().into_kind() {
+        if let Ok((k, m)) = b.knots(None) {
+            let ks: Vec<String> = k.iter().zip(&m).map(|(x, n)| format!("{x:.5}x{n}")).collect();
+            s += &format!(" degree {:?} knots [{}]", b.degree(), ks.join(", "));
+        }
+    }
+    s
 }
 
 /// Certify every rebuilt face's UV trim curve gap `|C'(t) - S'(p_eu(t))|` and vertex gap
@@ -2301,95 +3410,156 @@ fn certify_and_update_tolerances(
     surface_bounds: &BTreeMap<FaceId, f64>,
     edge_bounds: &BTreeMap<EdgeId, f64>,
     tol: f64,
+    parallel: bool,
 ) -> Result<()> {
     let mut edge_certified_gap: BTreeMap<EdgeId, f64> = BTreeMap::new();
     let mut vertex_certified_gap: BTreeMap<VertexId, f64> = BTreeMap::new();
     // `validate_pointers` rejects edge/vertex tolerances exceeding `1000 * brep.tolerance`.
     // Tighten the interval enclosure target so even after safety factors (`1.05x` / `2.02x`)
     // every certified edge/vertex tolerance stays strictly below that cap.
-    let max_entity_tol = 450.0 * b.tolerance().max(k.tolerances.zone_tol_3d);
+    // Prototype (lattice-deform): one cap per factor, edges' (1.05x: 900x) apart from vertices'
+    // (2.02x: 490x), so an imported edge already loose by most of its share (a cusp-healed
+    // trim, 3e-3 mm against a 1e-5 body tolerance) is not held to the vertices' tighter cap.
+    let base_tol = b.tolerance().max(k.tolerances.zone_tol_3d);
+    let max_entity_tol = 900.0 * base_tol;
+    let max_vertex_tol = 490.0 * base_tol;
 
+    // Prototype (lattice-deform): the trim-gap proofs only read the body, so they are listed
+    // first and, where `parallel`, worked out beside each other on the kernel's workers; the
+    // checks then run over the answers in the original order (same first error, same counts).
+    #[derive(Clone, Copy)]
+    struct GapJob<'a> {
+        f: FaceId,
+        e: EdgeId,
+        edge_curve: &'a Curve,
+        uv_curve: &'a Curve,
+        surface: &'a Surface,
+        interval: Extent1d,
+        eps_e: f64,
+        eps_f: f64,
+        allowed: f64,
+        /// The edge's and face's own tolerances: the gap proof's floor.
+        own: f64,
+    }
+    let br: &Brep = b;
+    let mut jobs: Vec<GapJob<'_>> = Vec::new();
     for &f in rebuild_faces {
         let eps_f = surface_bounds.get(&f).copied().unwrap_or(0.0);
-        let surface = b
+        let surface = br
             .face(f)?
             .surface
             .as_ref()
-            .ok_or_else(|| SolidError::invalid_input(OP, "rebuilt face has no surface"))?
-            .clone();
-        let loops = crate::topology::face::p2::loops(b, f, false, None)?;
+            .ok_or_else(|| SolidError::invalid_input(OP, "rebuilt face has no surface"))?;
+        let loops = crate::topology::face::p2::loops(br, f, false, None)?;
         for l in loops {
-            let Some(lu) = b.loop_(l)?.loopuse else {
+            let Some(lu) = br.loop_(l)?.loopuse else {
                 continue;
             };
-            let eus = crate::topology::loopuse::edgeuses(b, lu, None, None)?;
+            let eus = crate::topology::loopuse::edgeuses(br, lu, None, None)?;
             for eu in eus {
-                let Some(e) = b.edgeuse(eu)?.edge else {
+                let Some(e) = br.edgeuse(eu)?.edge else {
                     continue;
                 };
-                let Some(edge_curve) = topo_edge::curve(b, e)? else {
+                let Some(edge_curve) = topo_edge::curve(br, e)? else {
                     continue;
                 };
-                let interval = topo_edge::interval(b, e)?;
-                let (Some(uv_curve), _) = eu1::uv_trim_curve(b, eu)? else {
+                let interval = topo_edge::interval(br, e)?;
+                let (Some(uv_curve), _) = eu1::uv_trim_curve(br, eu)? else {
                     continue;
                 };
                 let eps_e = edge_bounds.get(&e).copied().unwrap_or(0.0);
-                let own = b.edge(e)?.tolerance + b.face(f)?.tolerance;
+                // jamnut: the proof aims at the gap there is, not below the entities' own
+                // tolerances (`own`) nor above `allowed`.
+                let own = br.edge(e)?.tolerance + br.face(f)?.tolerance;
                 let allowed = round_up(tol.max(eps_e + eps_f + own)).min(max_entity_tol);
-
-                let gap = enclose_edge_trim_gap(
-                    k,
-                    edge_curve,
-                    uv_curve,
-                    &surface,
-                    interval,
-                    (own, allowed),
-                )?;
-                if !(gap.is_finite() && gap <= allowed) {
-                    return Err(SolidError::invalid_input(
-                        OP,
-                        "rebuilt UV trim curve gap exceeds certified deformation bound",
-                    ));
-                }
-                let entry = edge_certified_gap.entry(e).or_insert(0.0);
-                *entry = entry.max(gap);
-
-                // Certify vertex-to-curve endpoint gaps in rounded intervals.
-                for (v_opt, t_end) in [
-                    (topo_edge::start_vertex(b, e)?, interval.min()),
-                    (topo_edge::end_vertex(b, e)?, interval.max()),
-                ] {
-                    if let Some(v) = v_opt {
-                        let vp = b.vertex(v)?.point;
-                        let Some((cp, _)) = curve_jet_ivl(edge_curve, Ivl::from(t_end), 0)? else {
-                            return Err(SolidError::invalid_input(
-                                OP,
-                                "could not enclose edge endpoint at vertex",
-                            ));
-                        };
-                        let diff = v3_sub(
-                            cp,
-                            V3 {
-                                x: Ivl::from(vp.x),
-                                y: Ivl::from(vp.y),
-                                z: Ivl::from(vp.z),
-                            },
-                        );
-                        let v_gap = v3_norm_upper(diff);
-                        let v_allowed = round_up(allowed + b.vertex(v)?.tolerance);
-                        if !(v_gap.is_finite() && v_gap <= v_allowed) {
-                            return Err(SolidError::invalid_input(
-                                OP,
-                                "rebuilt vertex gap exceeds certified deformation bound",
-                            ));
-                        }
-                        let ventry = vertex_certified_gap.entry(v).or_insert(0.0);
-                        *ventry = ventry.max(v_gap);
-                    }
-                }
+                jobs.push(GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed, own });
             }
         }
+    }
+    let gap_of = |kk: &Kernel, j: &GapJob<'_>| -> Result<f64> {
+        enclose_edge_trim_gap(kk, j.edge_curve, j.uv_curve, j.surface, j.interval, (j.own, j.allowed))
+    };
+    let beside = if parallel && jobs.len() > 1 && !solidcore_kernel::works_alone(k) {
+        solidcore_kernel::work_out_beside(k, jobs.len(), |wk, i| gap_of(wk, &jobs[i]))
+    } else {
+        None
+    };
+    let mut beside = beside.map(Vec::into_iter);
+    for j in &jobs {
+        let gap = match beside.as_mut() {
+            Some(it) => it
+                .next()
+                .ok_or_else(|| SolidError::port_invariant(OP, "a trim gap answer per edgeuse"))?
+                .take(k)?,
+            None => gap_of(k, j)?,
+        };
+        let GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed, .. } = *j;
+        let b = br;
+        if diag() && !(gap.is_finite() && gap <= allowed) {
+            let kind = |d: String| -> String { d.split(['(', ' ', '{']).next().unwrap_or("?").into() };
+            let (t0, t1) = (interval.min(), interval.max());
+            let uv_iv = uv_curve.natural_interval();
+            let (u0, u1) = (uv_iv.min(), uv_iv.max());
+            let (mut worst, mut at) = (0.0_f64, 0.0_f64);
+            for i in 0..=400 {
+                let sp = i as f64 / 400.0;
+                let c = edge_curve.evaluate_point(k, t0 + (t1 - t0) * sp)?;
+                let uv = uv_curve.evaluate_point(k, u0 + (u1 - u0) * sp)?;
+                let q = surface.evaluate_point(k, Point2::new(uv.x, uv.y))?;
+                let d = c.distance(q);
+                if d > worst {
+                    worst = d;
+                    at = sp;
+                }
+            }
+            eprintln!(
+                "[diag] TRIM GAP FAIL face {:?} ({}) edge {:?} ({}) pcurve {}: proved gap {gap:.3e} > allowed {allowed:.3e} (eps_e {eps_e:.2e} eps_f {eps_f:.2e}); sampled same-param gap {worst:.3e} at s={at:.3}; t[{t0:.4},{t1:.4}] u[{u0:.4},{u1:.4}]",
+                f, kind(format!("{:?}", surface.kind())), e, kind(format!("{:?}", edge_curve.kind())), kind(format!("{:?}", uv_curve.kind()))
+            );
+        }
+        if !(gap.is_finite() && gap <= allowed) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "rebuilt UV trim curve gap exceeds certified deformation bound",
+            ));
+        }
+        let entry = edge_certified_gap.entry(e).or_insert(0.0);
+        *entry = entry.max(gap);
+
+        // Certify vertex-to-curve endpoint gaps in rounded intervals.
+        for (v_opt, t_end) in [
+            (topo_edge::start_vertex(b, e)?, interval.min()),
+            (topo_edge::end_vertex(b, e)?, interval.max()),
+        ] {
+            if let Some(v) = v_opt {
+                let vp = b.vertex(v)?.point;
+                let Some((cp, _)) = curve_jet_ivl(edge_curve, Ivl::from(t_end), 0)? else {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "could not enclose edge endpoint at vertex",
+                    ));
+                };
+                let diff = v3_sub(
+                    cp,
+                    V3 {
+                        x: Ivl::from(vp.x),
+                        y: Ivl::from(vp.y),
+                        z: Ivl::from(vp.z),
+                    },
+                );
+                let v_gap = v3_norm_upper(diff);
+                let v_allowed = round_up(allowed + b.vertex(v)?.tolerance).min(max_vertex_tol);
+                if !(v_gap.is_finite() && v_gap <= v_allowed) {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "rebuilt vertex gap exceeds certified deformation bound",
+                    ));
+                }
+                let ventry = vertex_certified_gap.entry(v).or_insert(0.0);
+                *ventry = ventry.max(v_gap);
+            }
+        }
+
     }
 
     for (e, gap) in edge_certified_gap {
@@ -2429,7 +3599,7 @@ fn enclose_edge_trim_gap(
     let (u0, u1) = (uv_iv.min(), uv_iv.max());
     if !(t0.is_finite() && t1.is_finite() && t1 > t0 && u0.is_finite() && u1.is_finite() && u1 > u0)
     {
-        return Ok(f64::INFINITY);
+        { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #1"); } return Ok(f64::INFINITY); }
     }
     let dt_ds = Ivl::from(t1) - Ivl::from(t0);
     let du_ds = Ivl::from(u1) - Ivl::from(u0);
@@ -2437,7 +3607,7 @@ fn enclose_edge_trim_gap(
     let map_u = |s: Ivl| Ivl::from(u0) + s * du_ds;
 
     let Some(srf_prep) = PreparedSurface::of(k, surface)? else {
-        return Ok(f64::INFINITY);
+        { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #2"); } return Ok(f64::INFINITY); }
     };
     let mut seen = 0.0_f64;
     for j in 0..=TRIM_AIM_SAMPLES {
@@ -2455,12 +3625,19 @@ fn enclose_edge_trim_gap(
     let srf_dom = surface.natural_uv_domain_with_nurb(k)?;
     let (su0, su1) = (srf_dom.u_min(), srf_dom.u_max());
     let (sv0, sv1) = (srf_dom.v_min(), srf_dom.v_max());
-    // A span's enclosure may overhang the refitted domain by a sliver (a trim ending on the
-    // domain's edge, enclosed with rounding): up to a millionth of the domain, the part
-    // outside is clamped and its overhang added to the bound (`clamp_dom`), so the bound stays
-    // sound.
-    let pad_u = 1e-6 * ((su1 - su0).abs() + 1.0);
-    let pad_v = 1e-6 * ((sv1 - sv0).abs() + 1.0);
+    // Prototype (lattice-deform): a pcurve on the domain boundary (a cylinder's rim) is often
+    // ~1e-6 off it in a real model, and a pcurve that runs into the boundary tangentially (a
+    // blend's corner patch) has span enclosures that overshoot it by far more than the curve
+    // does; the overhang is paid for soundly by `clamp_slack` below (`overhang · |S_u|`), so
+    // allow it up to 1e-3 relative instead of refusing at 1e-10 (`SC_DEFORM_PAD`: `0` for
+    // 1e-10, or a relative pad).
+    let pad_rel = match std::env::var("SC_DEFORM_PAD") {
+        Ok(v) if v == "0" => 1e-10,
+        Ok(v) => v.parse().unwrap_or(1e-3),
+        Err(_) => 1e-3,
+    };
+    let pad_u = pad_rel * ((su1 - su0).abs() + 1.0);
+    let pad_v = pad_rel * ((sv1 - sv0).abs() + 1.0);
     let clamp_dom = |iv: Ivl, lo: f64, hi: f64, pad: f64| -> Option<(Ivl, f64)> {
         if iv.lo < lo - pad || iv.hi > hi + pad {
             return None;
@@ -2516,26 +3693,26 @@ fn enclose_edge_trim_gap(
     while let Some((sa, sb, depth, parent)) = work.pop_front() {
         inspected += 1;
         if inspected > MAX_CERT_CURVE_SPANS {
-            return Ok(f64::INFINITY);
+            { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #3"); } return Ok(f64::INFINITY); }
         }
 
         let sm = 0.5 * (sa + sb);
         let tm = map_t(Ivl::from(sm));
         let um = map_u(Ivl::from(sm));
         let Some((c_mid, _)) = curve_jet_ivl(edge_curve, tm, 0)? else {
-            return Ok(f64::INFINITY);
+            { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #4"); } return Ok(f64::INFINITY); }
         };
         let Some((uv_mid, _)) = curve_jet_ivl(uv_curve, um, 0)? else {
-            return Ok(f64::INFINITY);
+            { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #5"); } return Ok(f64::INFINITY); }
         };
         let Some((um_c, ov_mu)) = clamp_dom(uv_mid.x, su0, su1, pad_u) else {
-            return Ok(f64::INFINITY);
+            { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #6"); } return Ok(f64::INFINITY); }
         };
         let Some((vm_c, ov_mv)) = clamp_dom(uv_mid.y, sv0, sv1, pad_v) else {
-            return Ok(f64::INFINITY);
+            { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #7"); } return Ok(f64::INFINITY); }
         };
         let Some(s_mid) = srf_prep.jet_ivl(um_c, vm_c, 0)? else {
-            return Ok(f64::INFINITY);
+            { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #8"); } return Ok(f64::INFINITY); }
         };
         let err_mid = v3_sub(c_mid, s_mid.p);
         if v3_norm_lower(err_mid) > allowed {
@@ -2553,10 +3730,10 @@ fn enclose_edge_trim_gap(
         let (t_ivl, ov_t) = fenced(map_t(s_ivl), fence(&t_kinks, t0 + sm * (t1 - t0), (t0, t1)));
         let (u_ivl, ov_uc) = fenced(map_u(s_ivl), fence(&u_kinks, u0 + sm * (u1 - u0), (u0, u1)));
         let Some((_, dc_dt)) = curve_jet_ivl(edge_curve, t_ivl, 1)? else {
-            return Ok(f64::INFINITY);
+            { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #9"); } return Ok(f64::INFINITY); }
         };
         let Some((uv_span, duv_du)) = curve_jet_ivl(uv_curve, u_ivl, 1)? else {
-            return Ok(f64::INFINITY);
+            { if diag() { eprintln!("[diag]   trim-gap enclosure gave up at exit #10"); } return Ok(f64::INFINITY); }
         };
         let span_box = (
             clamp_dom(uv_span.x, su0, su1, pad_u),
@@ -2582,9 +3759,16 @@ fn enclose_edge_trim_gap(
                 );
                 round_up(v3_norm_upper(v3_add(err_mid, rem)) + clamp_slack + fence_slack)
             } else {
+                if diag() { eprintln!("[diag]   trim-gap: surface jet over span unavailable"); }
                 f64::INFINITY
             }
         } else {
+            if diag() {
+                eprintln!(
+                    "[diag]   trim-gap: uv span outside surface domain (clamp): u [{:.12e},{:.12e}] of [{su0},{su1}] pad {pad_u:.1e}; v [{:.12e},{:.12e}] of [{sv0},{sv1}] pad {pad_v:.1e}; depth {depth}",
+                    uv_span.x.lo, uv_span.x.hi, uv_span.y.lo, uv_span.y.hi
+                );
+            }
             f64::INFINITY
         };
 
