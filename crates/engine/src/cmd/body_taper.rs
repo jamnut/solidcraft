@@ -166,6 +166,28 @@ mod tests {
         assert!(v > 160.0 + 70.0 + 40.0 && v < 160.0 + 160.0 + 40.0, "volume {v}");
     }
 
+    /// A taper's ends change by Edit Feature under the command's names, and Redefine rebuilds it
+    /// in place: an even half-scale taper of the 4 x 4 bar over 10..20 keeps 160 + 280/3 + 40.
+    #[test]
+    fn body_taper_ends_change_by_edit_and_redefine() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [-2, -2, 0], "length": 4, "width": 4, "height": 30, "body_name": "Bar"}));
+        run(&mut s, "body.taper", json!({"bodies": ["Bar"], "axis": "Z", "start": 10, "length": 10, "scale": 0.5, "name": "Taper1"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Taper1", "set": {"start_continuity": "g2"}}));
+        let def = run(&mut s, "timeline.inspect", json!({"feature": "Taper1"}))["definition"].clone();
+        assert_eq!(def["continuity"], json!(["g2", "g0"]), "{def}");
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Taper1", "command": "body.taper", "params": {"bodies": ["Bar"], "axis": "Z", "start": 10, "length": 10, "scale": 0.5}}),
+        );
+        let def = run(&mut s, "timeline.inspect", json!({"feature": "Taper1"}))["definition"].clone();
+        assert_eq!(def["continuity"], Value::Null, "{def}");
+        let (v, ..) = measure(&s, "Bar");
+        let even = 160.0 + 16.0 * 10.0 * (1.0 + 0.5 + 0.25) / 3.0 + 40.0;
+        assert!((v - even).abs() < even * 1e-5, "volume {v}, expected {even}");
+    }
+
     #[test]
     fn body_taper_refuses_bad_params() {
         let mut s = Session::new(solidcraft_doc::Document::new("test"));

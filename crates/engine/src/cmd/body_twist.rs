@@ -188,6 +188,38 @@ mod tests {
         assert!(hi[0] <= 2.0 * 2.0_f64.sqrt() + 1e-3 && hi[0] > 2.5, "{hi:?}");
     }
 
+    /// A twist's ends change after it is made, by the names the command gives them: Edit
+    /// Feature takes `end_continuity` alone (the start keeps its stored value) and Redefine
+    /// rebuilds the twist in place from `body.twist`'s own parameters.
+    #[test]
+    fn body_twist_ends_change_by_edit_and_redefine() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [-2, -2, 0], "length": 4, "width": 4, "height": 30, "body_name": "Bar"}));
+        let made = run(&mut s, "body.twist", json!({"bodies": ["Bar"], "axis": "Z", "start": 10, "length": 10, "angle": 90, "name": "Twist1"}));
+        let id = made["feature"].clone();
+        let ends = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": "Twist1"}))["definition"]["continuity"].clone();
+        assert_eq!(ends(&mut s), Value::Null, "an even twist stores no ends");
+
+        run(&mut s, "timeline.edit", json!({"feature": "Twist1", "set": {"end_continuity": "g1"}}));
+        assert_eq!(ends(&mut s), json!(["g0", "g1"]));
+        run(&mut s, "timeline.edit", json!({"feature": "Twist1", "set": {"continuity": ["g2", "g2"]}}));
+        assert_eq!(ends(&mut s), json!(["g2", "g2"]));
+        let both = json!({"feature": "Twist1", "set": {"continuity": ["g1", "g1"], "start_continuity": "g0"}});
+        assert!(s.execute("timeline.edit", &both).is_err(), "accepted {both}");
+
+        let out = run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Twist1", "command": "body.twist", "params": {"bodies": ["Bar"], "axis": "Z", "start": 10, "length": 10, "angle": 45, "start_continuity": "g1", "end_continuity": "g1"}}),
+        );
+        assert_eq!(out["feature"], id, "{out}");
+        assert_eq!(ends(&mut s), json!(["g1", "g1"]));
+        // each twisted face is fitted within a quarter of the 0.005 mm tolerance over the 160 mm²
+        // that twists, which can move the volume by up to 0.2 mm³
+        let (v, ..) = measure(&s, "Bar");
+        assert!((v - 480.0).abs() < 0.2, "volume {v}");
+    }
+
     /// The cuff: `(2u - 1)^3` of a quarter turn holds the middle still and turns the ends a
     /// quarter turn opposite ways. The formula reads a parameter (`P`, the power) and follows
     /// it: at power 1 the twist is even again, from -90 to 90 degrees.
