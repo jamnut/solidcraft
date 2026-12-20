@@ -327,7 +327,15 @@ pub fn apply_deformed_geometry(
     mapped_surfaces: std::collections::BTreeMap<crate::topology::FaceId, Surface>,
     rebuild_faces: &std::collections::BTreeSet<crate::topology::FaceId>,
 ) -> Result<()> {
-    apply_deformed_geometry_with(k, b, mapped_vertices, mapped_curves, mapped_surfaces, rebuild_faces, None)
+    apply_deformed_geometry_with(
+        k,
+        b,
+        mapped_vertices,
+        mapped_curves,
+        mapped_surfaces,
+        rebuild_faces,
+        None,
+    )
 }
 
 /// Prototype (lattice-deform): [`apply_deformed_geometry`] with the rebuilt faces' UV trim
