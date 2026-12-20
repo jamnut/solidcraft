@@ -497,6 +497,11 @@ impl TwistMap {
 }
 
 impl SpaceMap for TwistMap {
+    /// The map is plain data, so faces may be refitted beside each other.
+    fn as_sync(&self) -> Option<&(dyn SpaceMap + Sync)> {
+        Some(self)
+    }
+
     fn map_point(&self, _k: &Kernel, p: Point3) -> Result<Point3> {
         let out = self.twisted([p.x, p.y, p.z]);
         if !out.iter().all(|c| c.is_finite()) {
