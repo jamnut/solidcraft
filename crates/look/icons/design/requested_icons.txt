@@ -22,6 +22,9 @@ axis_two_points	false
 bendtable	false
 blend	false
 body	false
+body_bend	false
+body_taper	false
+body_twist	false
 bom	false
 boss	false
 boundary_fill	false
