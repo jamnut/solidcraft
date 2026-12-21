@@ -354,10 +354,7 @@ pub fn apply_deformed_geometry_with(
         crate::topology::EdgeId,
         crate::curve::curve::p2::Curve,
     >,
-    mapped_surfaces: std::collections::BTreeMap<
-        crate::topology::FaceId,
-        crate::surface::surface::p2::Surface,
-    >,
+    mapped_surfaces: std::collections::BTreeMap<crate::topology::FaceId, Surface>,
     rebuild_faces: &std::collections::BTreeSet<crate::topology::FaceId>,
     kept: Option<(
         &[(crate::topology::EdgeuseId, crate::curve::curve::p2::Curve)],
