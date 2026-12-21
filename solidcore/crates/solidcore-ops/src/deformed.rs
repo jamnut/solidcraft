@@ -6,11 +6,14 @@
 //! faces and edges are tagged, the split and the deformation's copy carry the tags, and the
 //! result is read for them. Nothing is measured or sampled.
 
+use solidcore::deform::DeformFailure;
+use solidcore::error::EntityRef;
 use solidcore::{Brep, Kernel};
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::{finish_under, Body, Contract, Expect};
 use crate::error::status;
+use crate::error::Deformed;
 use crate::history::{recorded_into, History, Made};
 use crate::session::run_on;
 use crate::split::{split_faces, Tool};
@@ -23,13 +26,14 @@ use crate::{Error, Result};
 ///
 /// # Errors
 /// [`Error::Record`] for a record that cannot be converted; the split's errors; `deform`'s
-/// refusal (its status); the contract's.
+/// refusal (its status), as [`Error::DeformFailedAt`] with a point of the face or edge it names;
+/// the contract's.
 pub(crate) fn deformed(
     call: &'static str,
     target: &Record,
     tools: &[Tool],
     contract: Contract,
-    deform: impl FnOnce(&mut Kernel, &Brep) -> solidcore::Result<Brep>,
+    deform: impl FnOnce(&mut Kernel, &Brep) -> std::result::Result<Brep, DeformFailure>,
 ) -> Result<(Record, History)> {
     let (body, order) = Body::from_record(target, true)?;
     let all: Vec<usize> = (0..order.faces.len()).collect();
@@ -46,8 +50,21 @@ pub(crate) fn deformed(
             let expect = Expect::of_under(k, &mut brep, contract)?;
             let changed = match deform(k, &brep) {
                 Ok(b) => b,
-                Err(e) => {
-                    refusal = Some(status(e));
+                Err(DeformFailure { error, on, at }) => {
+                    let failed = status(error);
+                    let part = match on {
+                        Some(EntityRef::Face(_)) => Some(Deformed::Face),
+                        Some(EntityRef::Edge(_)) => Some(Deformed::Edge),
+                        _ => None,
+                    };
+                    refusal = Some(match (part, at) {
+                        (Some(part), Some(at)) => Error::DeformFailedAt {
+                            part,
+                            at: [at.x, at.y, at.z],
+                            cause: Box::new(failed),
+                        },
+                        _ => failed,
+                    });
                     return Ok(None);
                 }
             };

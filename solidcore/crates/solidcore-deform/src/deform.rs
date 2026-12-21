@@ -26,8 +26,12 @@ use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 
-pub use bend_map::{bend_brep, check_turn, BendMap, Neutral, PARALLEL_TO_ROUNDING};
-pub use brep::{deform_brep, deform_brep_by_surface, DeformOptions};
+pub use bend_map::{
+    bend_brep, bend_brep_naming, check_turn, BendMap, Neutral, PARALLEL_TO_ROUNDING,
+};
+pub use brep::{
+    deform_brep, deform_brep_by_surface, deform_brep_naming, DeformFailure, DeformOptions,
+};
 pub use law::{Continuity, Law};
 pub use surface_map::{
     is_valid_direction, MapMode, ProjectionMode, SurfaceToSurfaceMap, SurfaceToSurfaceOptions,

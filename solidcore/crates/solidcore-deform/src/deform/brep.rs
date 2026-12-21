@@ -268,17 +268,129 @@ pub fn deform_brep(
     map: &dyn SpaceMap,
     options: &DeformOptions,
 ) -> Result<Brep> {
+    deform_brep_naming(k, brep, map, options).map_err(|failed| failed.error)
+}
+
+/// Why [`deform_brep_naming`] failed: the error, and the face or edge of the B-rep it was
+/// given that the deformation was working on when it failed, with a point of it, so a caller
+/// can show which. `on` is `None` for a failure of the body as a whole (its options, or a solid
+/// that turns inside out), for one outside the work on single faces and edges, and for a
+/// cancellation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeformFailure {
+    /// What failed.
+    pub error: SolidError,
+    /// The face ([`EntityRef::Face`]) or edge ([`EntityRef::Edge`]) of the given B-rep it
+    /// failed on.
+    pub on: Option<EntityRef>,
+    /// A point of `on` on the given B-rep ([`point_on`]), where the kernel finds one.
+    pub at: Option<Point3>,
+}
+
+/// [`deform_brep`], naming the face or edge it fails on ([`DeformFailure`]). Naming it never
+/// changes an outcome: the deformation runs as [`deform_brep`]'s does.
+///
+/// # Errors
+///
+/// [`deform_brep`]'s, with the face or edge each was found on.
+pub fn deform_brep_naming(
+    k: &mut Kernel,
+    brep: &Brep,
+    map: &dyn SpaceMap,
+    options: &DeformOptions,
+) -> std::result::Result<Brep, DeformFailure> {
     let mut used_exact = false;
-    match deform_brep_with(k, brep, map, options, true, &mut used_exact) {
+    let mut on = None;
+    let result = match deform_brep_with(k, brep, map, options, true, &mut used_exact, &mut on) {
         Err(e) if used_exact && !e.is_cancelled() => {
-            deform_brep_with(k, brep, map, options, false, &mut used_exact)
+            on = None;
+            deform_brep_with(k, brep, map, options, false, &mut used_exact, &mut on)
         }
         result => result,
+    };
+    result.map_err(|error| {
+        // a stop the caller asked for is not about a face
+        let on = on.filter(|_| !error.is_cancelled());
+        let at = on.and_then(|on| point_on(k, brep, on));
+        DeformFailure { error, on, at }
+    })
+}
+
+/// A point of `on`, a face or edge of `brep`, to show it by: a point inside the face
+/// ([`crate::query::api_queries::face_internal_point`]) or the edge's midpoint, read on a copy
+/// of `brep` (the face's query edits the body it reads). `None` where the kernel finds none.
+fn point_on(k: &mut Kernel, brep: &Brep, on: EntityRef) -> Option<Point3> {
+    let (mut copy, copy_map) = brep_copy_mapped(k, brep).ok()?;
+    let p = match copy_map.get_at(Some(on)).ok()?? {
+        EntityRef::Face(f) => {
+            crate::query::api_queries::face_internal_point(k, &mut copy, f).ok()?
+        }
+        EntityRef::Edge(e) => {
+            let curve = topo_edge::curve(&copy, e).ok()??;
+            let interval = topo_edge::interval(&copy, e).ok()?;
+            curve
+                .evaluate_point(k, 0.5 * (interval.min() + interval.max()))
+                .ok()?
+        }
+        _ => return None,
+    };
+    (p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then_some(p)
+}
+
+/// The face or edge of the B-rep given to [`deform_brep_naming`] that the deformation is
+/// working on: set before the work on each, cleared after each stage that works on them one by
+/// one, so a failure names the one it was found on and no other.
+struct Working<'a> {
+    /// The given B-rep's face for each face of the copy that is deformed.
+    faces: BTreeMap<FaceId, FaceId>,
+    /// The given B-rep's edge for each edge of the copy.
+    edges: BTreeMap<EdgeId, EdgeId>,
+    on: &'a mut Option<EntityRef>,
+}
+
+impl<'a> Working<'a> {
+    /// The copy's entities mapped back to those of `brep`, through `copy_map`, the copy's map
+    /// from `brep`'s.
+    fn new(
+        brep: &Brep,
+        copy_map: &crate::topology::proto_topology::p1::CopyBrepMap<EntityRef>,
+        on: &'a mut Option<EntityRef>,
+    ) -> Result<Self> {
+        let mut faces = BTreeMap::new();
+        for f in brep_faces(brep, None)? {
+            if let Some(EntityRef::Face(copy)) = copy_map.get_at(Some(EntityRef::Face(f)))? {
+                faces.insert(copy, f);
+            }
+        }
+        let mut edges = BTreeMap::new();
+        for e in brep_edges(brep, None)? {
+            if let Some(EntityRef::Edge(copy)) = copy_map.get_at(Some(EntityRef::Edge(e)))? {
+                edges.insert(copy, e);
+            }
+        }
+        *on = None;
+        Ok(Self { faces, edges, on })
+    }
+
+    /// Working on the copy's face `f` now.
+    fn face(&mut self, f: FaceId) {
+        *self.on = self.faces.get(&f).map(|&f| EntityRef::Face(f));
+    }
+
+    /// Working on the copy's edge `e` now.
+    fn edge(&mut self, e: EdgeId) {
+        *self.on = self.edges.get(&e).map(|&e| EntityRef::Edge(e));
+    }
+
+    /// Done with single faces and edges for now.
+    fn done(&mut self) {
+        *self.on = None;
     }
 }
 
 /// [`deform_brep`], taking the map's exact face images when `exact` (and saying in
-/// `used_exact` whether it took any).
+/// `used_exact` whether it took any), and saying in `on` which face or edge of `brep` it was
+/// working on when it fails ([`Working`]).
 fn deform_brep_with(
     k: &mut Kernel,
     brep: &Brep,
@@ -286,6 +398,7 @@ fn deform_brep_with(
     options: &DeformOptions,
     exact: bool,
     used_exact: &mut bool,
+    on: &mut Option<EntityRef>,
 ) -> Result<Brep> {
     if !options.tolerance.is_finite() || options.tolerance <= 0.0 {
         return Err(SolidError::invalid_input(
@@ -296,6 +409,7 @@ fn deform_brep_with(
 
     let (mut out, copy_map) = brep_copy_mapped(k, brep)?;
     out.refresh_cached_topology();
+    let mut working = Working::new(brep, &copy_map, on)?;
 
     let all_faces = brep_faces(&out, None)?;
     if all_faces.is_empty() {
@@ -346,8 +460,10 @@ fn deform_brep_with(
     // boundary edge stays fixed within tolerance across its entire curve.
     if is_partial {
         for &e in selected_edges.intersection(&unselected_edges) {
+            working.edge(e);
             check_boundary_edge_fixed(k, &out, e, map, options.tolerance)?;
         }
+        working.done();
     }
 
     let affected_edges: BTreeSet<EdgeId> = if is_partial {
@@ -429,6 +545,7 @@ fn deform_brep_with(
     // Faces left to refit: the face, its fit domain, its piece and the piece's slack.
     let mut fit_jobs: Vec<(FaceId, Extent2d, Option<usize>, f64)> = Vec::new();
     for &f in &selected_faces {
+        working.face(f);
         let domain = face_uv_domain(k, &mut out, f)?;
         // A map smooth only piece by piece: the piece for this face, and how far it may
         // differ from the map on it, which the face's bound carries. Taken over the box of the
@@ -511,6 +628,7 @@ fn deform_brep_with(
         };
         fit_jobs.push((f, domain, piece, slack));
     }
+    working.done();
     let face_surface = |f: FaceId| -> Result<&Surface> {
         out.face(f)?
             .surface
@@ -544,6 +662,7 @@ fn deform_brep_with(
     };
     if let Some(answers) = beside {
         for (&(f, _, _, slack), answer) in fit_jobs.iter().zip(answers) {
+            working.face(f);
             let (refitted, bound) = answer.take(k)?;
             refitted_faces.insert(f);
             mapped_surfaces.insert(f, refitted);
@@ -551,6 +670,7 @@ fn deform_brep_with(
         }
     } else {
         for (f, domain, piece, slack) in &fit_jobs {
+            working.face(*f);
             let face_map: &dyn SpaceMap = match piece {
                 Some(i) => pieces[*i].as_ref(),
                 None => map,
@@ -562,6 +682,7 @@ fn deform_brep_with(
             surface_bounds.insert(*f, round_up(bound + slack));
         }
     }
+    working.done();
 
     phase("surfaces");
     // 3. Precompute and certify refitted edge curves.
@@ -569,6 +690,7 @@ fn deform_brep_with(
     let mut mapped_curves: BTreeMap<EdgeId, Curve> = BTreeMap::new();
     let mut edge_bounds: BTreeMap<EdgeId, f64> = BTreeMap::new();
     for &e in &affected_edges {
+        working.edge(e);
         let Some(curve) = topo_edge::curve(&out, e)? else {
             continue;
         };
@@ -652,6 +774,7 @@ fn deform_brep_with(
         mapped_curves.insert(e, refitted);
         edge_bounds.insert(e, round_up(bound + slack));
     }
+    working.done();
 
     // 3b. A seam edge (one a refitted face uses twice, where the face closes on itself) is the
     //     refitted surface's own iso-curve along the seam, not a fit of its own: the kernel
@@ -659,6 +782,7 @@ fn deform_brep_with(
     //     The surface keeps the face's parameters, so the iso-curve is within the surface's
     //     proved bound of the edge's image.
     for &f in &refitted_faces {
+        working.face(f);
         let (Some(image), Some(&bound)) = (mapped_surfaces.get(&f), surface_bounds.get(&f)) else {
             continue;
         };
@@ -691,6 +815,7 @@ fn deform_brep_with(
             edge_bounds.insert(e, round_up(bound + deviation));
         }
     }
+    working.done();
 
     // Classify closed-solid input by topology (`is_manifold_solid`), never by whether the
     // input volume sign was decided `Positive`.
@@ -787,7 +912,9 @@ fn deform_brep_with(
         &edge_bounds,
         options.tolerance,
         map.as_sync().is_some(),
+        &mut working,
     )?;
+    working.done();
     phase("trim gaps");
 
     out.refresh_cached_topology();
@@ -3591,6 +3718,7 @@ fn pulled_into_domain(
     Some(moved)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn certify_and_update_tolerances(
     k: &Kernel,
     b: &mut Brep,
@@ -3599,6 +3727,7 @@ fn certify_and_update_tolerances(
     edge_bounds: &BTreeMap<EdgeId, f64>,
     tol: f64,
     parallel: bool,
+    working: &mut Working<'_>,
 ) -> Result<()> {
     let mut edge_certified_gap: BTreeMap<EdgeId, f64> = BTreeMap::new();
     let mut vertex_certified_gap: BTreeMap<VertexId, f64> = BTreeMap::new();
@@ -3692,6 +3821,7 @@ fn certify_and_update_tolerances(
     };
     let mut beside = beside.map(Vec::into_iter);
     for j in &jobs {
+        working.face(j.f);
         let gap = match beside.as_mut() {
             Some(it) => it
                 .next()
@@ -4898,6 +5028,85 @@ mod tests {
         assert!(curve_jet2_ivl(&kinked, Ivl::new(0.0, 0.5))
             .unwrap()
             .is_some());
+    }
+
+    /// A twist that refuses the points inside one face of a cube, the top's ([`RefusesTop`]):
+    /// the deformation fails, [`deform_brep_naming`] names that face of the cube it was given
+    /// (not of its copy) with a point of it, and [`deform_brep`] fails with the same error.
+    #[test]
+    fn a_failure_names_the_face_it_was_found_on() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let mut cube = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let twist = crate::deform::TwistMap::with_law(
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.3,
+            crate::deform::Law::even(),
+        )
+        .unwrap();
+        let map = RefusesTop(twist);
+        let failed =
+            deform_brep_naming(&mut k, &cube, &map, &DeformOptions::default()).unwrap_err();
+        assert_eq!(
+            failed.error,
+            deform_brep(&mut k, &cube, &map, &DeformOptions::default()).unwrap_err()
+        );
+        let Some(EntityRef::Face(f)) = failed.on else {
+            panic!("names no face: {failed:?}");
+        };
+        assert!(brep_faces(&cube, None).unwrap().contains(&f));
+        let top = crate::query::api_queries::face_internal_point(&k, &mut cube, f).unwrap();
+        assert!((top.z - 1.0).abs() < 1e-9, "not the top: {top:?}");
+        // the point it gives is that face's, on the cube as it was
+        let at = failed.at.unwrap();
+        let within = |c: f64| (0.0..=1.0).contains(&c);
+        assert!(
+            (at.z - 1.0).abs() < 1e-9 && within(at.x) && within(at.y),
+            "{at:?}"
+        );
+    }
+
+    /// A twist that refuses to map the points well inside the top face of the unit cube
+    /// (`z = 1`, both `x` and `y` in `(0.2, 0.8)`), which no vertex or edge of the cube reaches.
+    struct RefusesTop(crate::deform::TwistMap);
+
+    impl SpaceMap for RefusesTop {
+        fn map_point(&self, k: &Kernel, p: Point3) -> Result<Point3> {
+            let inside = |c: f64| c > 0.2 && c < 0.8;
+            if (p.z - 1.0).abs() < 1e-9 && inside(p.x) && inside(p.y) {
+                return Err(SolidError::invalid_input(OP, "a test point inside the top"));
+            }
+            self.0.map_point(k, p)
+        }
+
+        fn enclose_box(&self, k: &Kernel, p_box: Box3) -> Result<Option<Box3>> {
+            self.0.enclose_box(k, p_box)
+        }
+
+        fn enclose_jet(
+            &self,
+            k: &Kernel,
+            p_box: Box3,
+        ) -> Result<Option<crate::deform::JetEnclosure>> {
+            self.0.enclose_jet(k, p_box)
+        }
+
+        fn enclose_second_jet(
+            &self,
+            k: &Kernel,
+            p_box: Box3,
+        ) -> Result<Option<crate::deform::SecondJetEnclosure>> {
+            self.0.enclose_second_jet(k, p_box)
+        }
+
+        fn enclose_third_jet(
+            &self,
+            k: &Kernel,
+            p_box: Box3,
+        ) -> Result<Option<crate::deform::ThirdJetEnclosure>> {
+            self.0.enclose_third_jet(k, p_box)
+        }
     }
 
     /// Along Z onto the xy plane with control `C(u, v) = (u, v, u)`: `Φ(x, y, z) = (x, y,

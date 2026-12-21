@@ -6,7 +6,7 @@
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
 pub use solidcore::deform::Neutral;
-use solidcore::deform::{bend_brep, BendMap, DeformOptions};
+use solidcore::deform::{bend_brep_naming, BendMap, DeformOptions};
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::Contract;
@@ -94,6 +94,6 @@ pub fn bend_body_with_history(
         faces: None,
     };
     deformed("bend::body", target, &tools, contract, |k, brep| {
-        bend_brep(k, brep, &map, &deform_opts)
+        bend_brep_naming(k, brep, &map, &deform_opts)
     })
 }

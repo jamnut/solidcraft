@@ -7,7 +7,7 @@
 //! [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
-use solidcore::deform::{deform_brep, DeformOptions, TwistMap};
+use solidcore::deform::{deform_brep_naming, DeformOptions, TwistMap};
 pub use solidcore::deform::{Continuity, Law};
 use solidcore_record::brep::Brep as Record;
 use solidcore_record::brep::Surface as RecordSurface;
@@ -84,7 +84,7 @@ pub fn twist_body_with_history(
         faces: None,
     };
     deformed("twist::body", target, &tools, contract, |k, brep| {
-        deform_brep(k, brep, &map, &deform_opts)
+        deform_brep_naming(k, brep, &map, &deform_opts)
     })
 }
 

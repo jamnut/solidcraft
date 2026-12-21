@@ -1076,6 +1076,32 @@ pub fn bend_brep(
     crate::deform::deform_brep(k, brep, map, options)
 }
 
+/// [`bend_brep`], naming the face or edge it fails on ([`crate::deform::DeformFailure`]).
+///
+/// # Errors
+///
+/// [`bend_brep`]'s: a turn past half a circle names nothing, the deformation's errors name the
+/// face or edge each was found on.
+pub fn bend_brep_naming(
+    k: &mut Kernel,
+    brep: &crate::topology::Brep,
+    map: &BendMap,
+    options: &crate::deform::DeformOptions,
+) -> std::result::Result<crate::topology::Brep, crate::deform::DeformFailure> {
+    let refused = |error| crate::deform::DeformFailure {
+        error,
+        on: None,
+        at: None,
+    };
+    let mut points = Vec::new();
+    for v in crate::topology::brep::p1::vertices(brep, None).map_err(refused)? {
+        let p = brep.vertex(v).map_err(refused)?.point;
+        points.push([p.x, p.y, p.z]);
+    }
+    check_turn(map, points).map_err(refused)?;
+    crate::deform::deform_brep_naming(k, brep, map, options)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

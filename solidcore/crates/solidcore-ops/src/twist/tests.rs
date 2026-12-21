@@ -278,3 +278,61 @@ fn refuses_a_rough_formula() {
     };
     assert!(twist_body(&rec, &options, Contract::Proved).is_err());
 }
+
+/// A deformation that names the face or edge it failed on, with a point of it, fails with
+/// [`Error::DeformFailedAt`] at that point, its own refusal kept as the cause and read in the
+/// message; one that names nothing fails with its refusal alone.
+#[test]
+fn a_deformation_failure_names_its_face_or_edge_by_a_point() {
+    use solidcore::deform::DeformFailure;
+    use solidcore::error::{EntityRef, SolidError};
+    use solidcore::geom::vector3d::Point3;
+    let bar = make_box([-2.0, -2.0, -5.0], [4.0, 4.0, 20.0]).unwrap();
+    let (rec, _) = bar.to_record().unwrap();
+    let refusal = || SolidError::invalid_input("deform::brep::deform_brep", "a test refusal");
+    for edge in [false, true] {
+        let failed = deformed("twist::body", &rec, &[], Contract::Proved, |_, b| {
+            let on = if edge {
+                EntityRef::Edge(solidcore::topology::brep::p1::edges(b, None).unwrap()[0])
+            } else {
+                EntityRef::Face(solidcore::topology::brep::p1::faces(b, None).unwrap()[0])
+            };
+            Err(DeformFailure {
+                error: refusal(),
+                on: Some(on),
+                at: Some(Point3::new(2.0, 0.5, 15.0)),
+            })
+        })
+        .unwrap_err();
+        let Error::DeformFailedAt { part, at, cause } = &failed else {
+            panic!("{failed:?}");
+        };
+        let want = if edge {
+            crate::Deformed::Edge
+        } else {
+            crate::Deformed::Face
+        };
+        assert_eq!((*part, *at), (want, [2.0, 0.5, 15.0]));
+        assert!(matches!(
+            **cause,
+            Error::Refused {
+                reason: "a test refusal",
+                ..
+            }
+        ));
+        let part = if edge { "edge" } else { "face" };
+        assert_eq!(
+            failed.to_string(),
+            format!("the deformation failed on the {part} at (2.000, 0.500, 15.000): {cause}")
+        );
+    }
+    let failed = deformed("twist::body", &rec, &[], Contract::Proved, |_, _| {
+        Err(DeformFailure {
+            error: refusal(),
+            on: None,
+            at: None,
+        })
+    })
+    .unwrap_err();
+    assert!(matches!(failed, Error::Refused { .. }), "{failed:?}");
+}
