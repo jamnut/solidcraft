@@ -10713,6 +10713,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         FeatureKind::Move { rotate_about: Some(about), .. } => {
             reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
         }
+        FeatureKind::BendBody { first_limit, second_limit, .. } => {
+            for r in [first_limit, second_limit].into_iter().flatten() {
+                reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
+            }
+        }
         FeatureKind::CapturePosition { moves, joints } => {
             "capture_position".hash(&mut h);
             for m in moves {

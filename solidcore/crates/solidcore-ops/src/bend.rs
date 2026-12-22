@@ -1,15 +1,18 @@
 //! Bending a solid or sheet body round an axis, keeping lengths on a neutral plane.
 //!
-//! Ops validates the options, converts through `solidcore-convert`, calls
+//! Ops validates the options, splits the body's faces at the planes where a limited bend starts
+//! and ends (its curvature jumps there, and each face must lie on one side:
+//! [`solidcore::deform::BendMap::limited`]), converts through `solidcore-convert`, calls
 //! [`solidcore::deform::bend_brep`] with a [`solidcore::deform::BendMap`], enforces the result
 //! contract via [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
-pub use solidcore::deform::Neutral;
 use solidcore::deform::{bend_brep_naming, BendMap, DeformOptions};
+pub use solidcore::deform::{Limit, Neutral};
 use solidcore_record::brep::Brep as Record;
+use solidcore_record::brep::Surface as RecordSurface;
 
-use crate::body::Contract;
+use crate::body::{Body, Contract};
 use crate::deformed::deformed;
 use crate::error::status;
 use crate::history::History;
@@ -27,6 +30,9 @@ pub struct BendOptions {
     pub axis: [f64; 3],
     /// The radius the neutral plane is wrapped to, in millimetres.
     pub radius: f64,
+    /// Where the bend starts and ends along the part: none (it bends all the way), one or two
+    /// ([`BendMap::limited`]). Past a limit the part runs on straight, tangent to the bend.
+    pub limits: Vec<Limit>,
     /// Refitting tolerance in millimetres.
     pub tolerance: f64,
 }
@@ -53,6 +59,7 @@ impl BendOptions {
             normal: map.normal(),
             axis: map.axis(),
             radius: map.radius(),
+            limits: Vec::new(),
             tolerance,
         })
     }
@@ -74,7 +81,8 @@ pub fn bend_body(target: &Record, options: &BendOptions, contract: Contract) -> 
 }
 
 /// [`bend_body`], with the result's history relative to `target`: each face modified from the
-/// face it is, so names and attachments carry over ([`crate::deformed`]).
+/// face it is, or split from it at a limit's plane, so names and attachments carry over
+/// ([`crate::deformed`]).
 ///
 /// # Errors
 /// As [`bend_body`].
@@ -87,8 +95,9 @@ pub fn bend_body_with_history(
         return Err(Error::Argument);
     }
     let map = BendMap::new(options.origin, options.normal, options.axis, options.radius)
+        .and_then(|m| m.limited(&options.limits))
         .map_err(status)?;
-    let tools: Vec<Tool> = Vec::new();
+    let tools = end_tools(target, &map)?;
     let deform_opts = DeformOptions {
         tolerance: options.tolerance,
         faces: None,
@@ -97,3 +106,31 @@ pub fn bend_body_with_history(
         bend_brep_naming(k, brep, &map, &deform_opts)
     })
 }
+
+/// The planes to split `target`'s faces at: those of a limited bend's start and end that the
+/// body reaches past on both sides ([`BendMap::cut_planes`]); none for a bend that bends all the
+/// way.
+fn end_tools(target: &Record, map: &BendMap) -> Result<Vec<Tool>> {
+    if map.span() == (None, None) {
+        return Ok(Vec::new());
+    }
+    let (body, _) = Body::from_record(target, true)?;
+    let (lo, hi) = body.loose_bounds()?;
+    let tools: Vec<Tool> = map
+        .cut_planes(lo, hi)
+        .into_iter()
+        .map(|p| Tool {
+            surface: RecordSurface::Plane {
+                origin: p.origin,
+                u_axis: p.u_axis,
+                v_axis: p.v_axis,
+            },
+            domain: [p.domain, p.domain],
+        })
+        .collect();
+    Ok(tools)
+}
+
+#[cfg(test)]
+#[path = "bend/tests.rs"]
+mod tests;

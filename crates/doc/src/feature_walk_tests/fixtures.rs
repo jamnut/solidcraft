@@ -431,7 +431,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "bend_body",
             json!({"type": "bend_body", "bodies": ["B"], "neutral": {"type": "plane", "plane": plane("bend")},
-                "axis": {"type": "model", "geo": {"type": "edge", "at": o}}, "tolerance": "bend.tolerance"}),
+                "axis": {"type": "model", "geo": {"type": "edge", "at": o}}, "first_limit": {"type": "face", "at": o},
+                "tolerance": "bend.tolerance"}),
         ),
         (
             "twist_body",

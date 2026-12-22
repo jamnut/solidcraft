@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::types::{BendNeutral, LengthExpr, RevolveAxis, StringList};
+use super::types::{BendNeutral, GeoRefParam, LengthExpr, RevolveAxis, StringList};
 
 /// Bend bodies round an axis line, keeping lengths on a neutral plane parallel to it. The radius
 /// is the axis's distance from the neutral plane, and the bend goes towards the axis.
@@ -22,6 +22,18 @@ pub struct BendBodyParams {
     /// plane, a construction plane, an explicit plane, a picked planar face (`{face: [x, y, z]}`),
     /// or a line of a sketch (`{curve, sketch}`: the plane through it along the axis).
     pub neutral: BendNeutral,
+    /// Where the bend stops along the part, square to the way the part runs round the bend: a
+    /// flat face or a plane, a line in such a plane (an edge, a sketch line or an axis), or a
+    /// point it goes through (a vertex, a sketch point, a construction point or
+    /// `{point: [x, y, z]}`). Past a limit the part runs on straight, tangent to the bend. With
+    /// one limit (either one) the bend runs from it towards the line it leaves in place and on
+    /// past it; with both, between them, in either order. Default: none, the bend runs all the
+    /// way.
+    #[serde(default)]
+    pub first_limit: Option<GeoRefParam>,
+    /// The other place the bend stops, as `first_limit`.
+    #[serde(default)]
+    pub second_limit: Option<GeoRefParam>,
     /// Refitting tolerance (length, default `0.005 mm`).
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,

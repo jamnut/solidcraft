@@ -293,7 +293,7 @@ surface_morph
   moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2], projection.dir[0], projection.dir[1]
   face points: [0, 0, 0]
 bend_body
-  moves: axis.geo.at[0], axis.geo.at[1], axis.geo.at[2], neutral.plane.axis_dir[0], neutral.plane.axis_dir[1], neutral.plane.axis_origin[0], neutral.plane.axis_origin[1], neutral.plane.axis_origin[2]
+  moves: axis.geo.at[0], axis.geo.at[1], axis.geo.at[2], first_limit.at[0], first_limit.at[1], first_limit.at[2], neutral.plane.axis_dir[0], neutral.plane.axis_dir[1], neutral.plane.axis_origin[0], neutral.plane.axis_origin[1], neutral.plane.axis_origin[2]
 twist_body
   moves: axis.geo.at[0], axis.geo.at[1], axis.geo.at[2]
 taper_body

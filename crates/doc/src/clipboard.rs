@@ -688,6 +688,11 @@ impl crate::Feature {
                     checked_geo(&p.b, 0)?;
                 }
             }
+            K::BendBody { first_limit, second_limit, .. } => {
+                for g in [first_limit, second_limit].into_iter().flatten() {
+                    checked_geo(g, 0)?;
+                }
+            }
             K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => checked_geo(at, 0)?,
             _ => {}
         }
@@ -848,6 +853,11 @@ impl crate::Feature {
                 for p in pairs {
                     remap_geo(&mut p.a, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                     remap_geo(&mut p.b, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::BendBody { first_limit, second_limit, .. } => {
+                for g in [first_limit, second_limit].into_iter().flatten() {
+                    remap_geo(g, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
             K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => {

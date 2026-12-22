@@ -4532,11 +4532,22 @@ pub enum FeatureKind {
     /// side of the plane from the axis stretches, on the near side shrinks; faces and edges are
     /// refitted within `tolerance`. `neutral` is `None` in a bend saved before the axis line
     /// set the radius (plane, axis direction and radius): it is refused until picked again.
+    ///
+    /// `first_limit` and `second_limit` (each optional, in either order) stop the bend along the
+    /// part: each a planar face or plane, a line or a point, setting the plane square to the
+    /// part's direction through it. Past a limit the part runs on straight, tangent to the bend.
+    /// One limit bends from it towards the line that stays put and on past it; two bend between
+    /// them, and when both lie on one side of that line the straight part holding it stays put.
+    /// Faces crossing a limit's plane are split there.
     BendBody {
         bodies: Vec<BodyName>,
         axis: AxisRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         neutral: Option<BendNeutral>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_limit: Option<GeoRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second_limit: Option<GeoRef>,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
     },

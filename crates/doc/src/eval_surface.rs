@@ -169,6 +169,60 @@ pub(crate) fn bend_axis_and_neutral(
     Ok((axis_origin, axis_dir, neutral))
 }
 
+/// Where a bend's limit is ([`FeatureKind::BendBody`]'s `first_limit` and `second_limit`), in
+/// component `component`'s
+/// frame: a plane (origin, normal), a line (origin, direction) or a point, as the kernel takes
+/// them ([`kernel::services::bend::Limit`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BendLimitAt {
+    Plane(Vec3, Vec3),
+    Line(Vec3, Vec3),
+    Point(Vec3),
+}
+
+/// The bend limits `limits` as they stand in the model `st`: a planar face or a plane sets the
+/// limit's plane, an edge, sketch line or axis a line in it, anything else a point it goes
+/// through.
+///
+/// # Errors
+///
+/// A pick that cannot be found, or a face that is not flat.
+pub(crate) fn bend_limits<'a>(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    limits: impl IntoIterator<Item = &'a crate::construct::GeoRef>,
+) -> Result<Vec<BendLimitAt>> {
+    use crate::construct::{ConstructGeom, GeoRef};
+    let ctx = crate::construct::Ctx { doc, vals, st, depth: 0, component };
+    let worded = |e: DocError| match e {
+        DocError::Invalid(m) => DocError::Invalid(format!("Bend: a limit: {m}")),
+        other => other,
+    };
+    limits
+        .into_iter()
+        .map(|g| {
+            Ok(match g {
+                GeoRef::Plane { .. } | GeoRef::Face { .. } | GeoRef::SketchPlane { .. } => {
+                    let pl = crate::construct::plane(&ctx, g).map_err(worded)?;
+                    BendLimitAt::Plane(pl.origin, pl.normal())
+                }
+                GeoRef::Edge { .. } | GeoRef::SketchCurve { .. } | GeoRef::World { .. } | GeoRef::Axis { .. } => {
+                    let (o, d) = crate::construct::line(&ctx, g).map_err(worded)?;
+                    BendLimitAt::Line(o, d)
+                }
+                GeoRef::Datum { datum } => match crate::construct::resolve_datum_in(doc, datum, component)? {
+                    ConstructGeom::Plane(pl) => BendLimitAt::Plane(pl.origin, pl.normal()),
+                    ConstructGeom::Axis { origin, dir } => BendLimitAt::Line(origin, dir),
+                    ConstructGeom::Point(p) => BendLimitAt::Point(p),
+                },
+                _ => BendLimitAt::Point(crate::construct::point(&ctx, g).map_err(worded)?),
+            })
+        })
+        .collect()
+}
+
 /// The neutral radius of a bend round `axis` keeping lengths on `neutral` in component
 /// `component`, as the model `st` stands: the axis's distance from the neutral plane. The
 /// refusal a bend would meet when the plane is not parallel to the axis or holds it.
@@ -1416,7 +1470,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::BendBody { bodies, axis, neutral, tolerance } => {
+        FeatureKind::BendBody { bodies, axis, neutral, first_limit, second_limit, tolerance } => {
             let tol = val(vals, tolerance, Kind::Length)?;
             if !(tol.is_finite() && tol > 0.0) {
                 return Err(DocError::Invalid("Bend: the tolerance must be above zero".into()));
@@ -1430,6 +1484,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 ));
             };
             let (axis_origin, axis_dir, neutral) = bend_axis_and_neutral(doc, vals, st, f.component, axis, neutral)?;
+            let limits = bend_limits(doc, vals, st, f.component, [first_limit, second_limit].into_iter().flatten())?;
             let comp_world = doc.component_transform(f.component);
             for name in bodies {
                 let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
@@ -1449,8 +1504,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 } else {
                     kernel::services::bend::Neutral::Line { origin: [no.x, no.y, no.z], dir: [nv.x, nv.y, nv.z] }
                 };
-                let opts = kernel::services::bend::BendOptions::round_axis([ao.x, ao.y, ao.z], [ad.x, ad.y, ad.z], surface, tol)
+                let mut opts = kernel::services::bend::BendOptions::round_axis([ao.x, ao.y, ao.z], [ad.x, ad.y, ad.z], surface, tol)
                     .map_err(|e| DocError::Invalid(format!("Bend: {e}")))?;
+                let arr = |v: Vec3| [v.x, v.y, v.z];
+                opts.limits = limits
+                    .iter()
+                    .map(|l| match *l {
+                        BendLimitAt::Plane(o, n) => {
+                            kernel::services::bend::Limit::Plane { origin: arr(to_body_point(o)), normal: arr(to_body_vec(n)) }
+                        }
+                        BendLimitAt::Line(o, d) => kernel::services::bend::Limit::Line { origin: arr(to_body_point(o)), dir: arr(to_body_vec(d)) },
+                        BendLimitAt::Point(p) => kernel::services::bend::Limit::Point { at: arr(to_body_point(p)) },
+                    })
+                    .collect();
                 let bent = kernel::bend_body(&mb.body, &opts)?;
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(crate::lineage::Traced::step(bent, &[&mb.traced()]));

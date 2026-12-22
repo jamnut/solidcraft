@@ -13,10 +13,30 @@
 //! plane (`d = 0`) wraps onto the cylinder of radius `R` about the axis `o + R n + w a`, and
 //! the plane at depth `d` onto the cylinder of radius `R - d`. The map is smooth, and
 //! orientation-preserving where `rho > 0` (its Jacobian determinant is `rho / R`).
+//!
+//! A bend may be limited ([`BendMap::limited`]) to the slab of `s` between a start and an end
+//! (`start <= 0 <= end`, either open). Past the end the part runs on straight, tangent to the
+//! bend: it moves rigidly as the slice at the end does,
+//!
+//! ```text
+//! p' = o + (rho sin phi + u cos phi) t + (R - rho cos phi + u sin phi) n + w a,
+//!      phi = end / R,   u = s - end
+//! ```
+//!
+//! and before the start likewise. The map is continuous, and on the neutral plane so is its
+//! slope along the part: the straight runs leave the bend tangent to it. Off the neutral plane
+//! that slope keeps its direction across a limit but not its length (the bend stretches the
+//! part by `rho / R` there, the straight run not at all), so a face crossing a limit slantwise
+//! to the part meets its own image at a slight crease, and the curvature jumps at the two
+//! planes on every face. A face that crosses one has an image no smooth fit follows; the caller
+//! splits the body's faces at the planes first ([`BendMap::cut_planes`]).
+//! Each face then lies in one of three pieces, before, within or after the bend, and is mapped
+//! by that piece's own smooth map ([`SpaceMap::pieces`]), as a twist's faces are.
 
 use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 use crate::curve::curve::p2::Curve;
 use crate::curve::ellipse::Ellipse;
+use crate::deform::twist_map::CutPlane;
 use crate::deform::{
     Box3, Hessian3, JetEnclosure, SecondJetEnclosure, SpaceMap, Third3, ThirdJetEnclosure,
 };
@@ -43,6 +63,52 @@ pub struct BendMap {
     /// Columns of the frame: `t` (along the part), `n` (towards the axis), `a` (the axis).
     basis: [[f64; 3]; 3],
     radius: f64,
+    /// Where the bend starts along the part (`s`, at most 0); `None`: it bends all the way.
+    start: Option<f64>,
+    /// Where the bend ends along the part (`s`, at least 0); `None`: it bends all the way.
+    end: Option<f64>,
+    piece: Piece,
+}
+
+/// Which part of a limited bend a map is ([`BendMap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    /// The whole bend: straight before the start, bending between start and end, straight
+    /// after the end.
+    Whole,
+    /// Before the start: moved rigidly as the slice at the start.
+    Before,
+    /// The bend unlimited (it is the bend between start and end).
+    Within,
+    /// After the end: moved rigidly as the slice at the end.
+    After,
+}
+
+/// Where a limited bend starts or ends ([`BendMap::limited`]): a plane square to the
+/// direction the part runs round the bend (`t`), given by a plane, a line in such a plane, or a
+/// point it goes through.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Limit {
+    /// The plane through `origin` square to `normal`, which must run along `t`.
+    Plane {
+        /// A point on the plane.
+        origin: [f64; 3],
+        /// The plane's normal.
+        normal: [f64; 3],
+    },
+    /// The line through `origin` along `dir`, which must lie square to `t`: the limit is the
+    /// plane square to `t` that holds it.
+    Line {
+        /// A point on the line.
+        origin: [f64; 3],
+        /// The line's direction.
+        dir: [f64; 3],
+    },
+    /// The plane square to `t` through `at`.
+    Point {
+        /// The point.
+        at: [f64; 3],
+    },
 }
 
 fn finite3(v: [f64; 3]) -> bool {
@@ -240,7 +306,272 @@ impl BendMap {
             origin,
             basis,
             radius,
+            start: None,
+            end: None,
+            piece: Piece::Whole,
         })
+    }
+
+    /// This bend limited to the slab between `limits` (none, one or two; [`Limit`]), each
+    /// found at its place `s` along the part:
+    ///
+    /// - none: the bend unchanged;
+    /// - one: it bends from the limit towards the line that stays put and on past it, and the
+    ///   part beyond the limit, further from that line, runs on straight;
+    /// - two: it bends between them. When both lie on one side of the line that stays put,
+    ///   the straight part that holds that line stays put instead, so the bend starts at the
+    ///   nearer limit (its axis moves along the part with it).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for more than two limits, a non-finite one, a plane not
+    /// square to the part's direction or a line not in such a plane (to rounding,
+    /// [`PARALLEL_TO_ROUNDING`]), a single limit on the line that stays put, or two at one place.
+    pub fn limited(self, limits: &[Limit]) -> Result<Self> {
+        if limits.len() > 2 {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a bend takes at most two limits, one at each end",
+            ));
+        }
+        let t = self.col(0);
+        let mut places = Vec::with_capacity(limits.len());
+        for limit in limits {
+            let at = match *limit {
+                Limit::Plane { origin, normal } => {
+                    if !finite3(origin) || !finite3(normal) {
+                        return Err(SolidError::invalid_input(OP, "a limit is not finite"));
+                    }
+                    let n = unit(normal).ok_or_else(|| {
+                        SolidError::invalid_input(OP, "a limit plane has no normal")
+                    })?;
+                    let across = cross(n, t);
+                    if dot(across, across) > PARALLEL_TO_ROUNDING * PARALLEL_TO_ROUNDING {
+                        return Err(SolidError::invalid_input(
+                            OP,
+                            "a limit plane must be square to the way the part runs round the \
+                             bend: a slanted or curved limit is not taken",
+                        ));
+                    }
+                    origin
+                }
+                Limit::Line { origin, dir } => {
+                    if !finite3(origin) || !finite3(dir) {
+                        return Err(SolidError::invalid_input(OP, "a limit is not finite"));
+                    }
+                    let l = unit(dir).ok_or_else(|| {
+                        SolidError::invalid_input(OP, "a limit line has no length")
+                    })?;
+                    if dot(l, t).abs() > PARALLEL_TO_ROUNDING {
+                        return Err(SolidError::invalid_input(
+                            OP,
+                            "a limit line must lie square to the way the part runs round the \
+                             bend",
+                        ));
+                    }
+                    origin
+                }
+                Limit::Point { at } => {
+                    if !finite3(at) {
+                        return Err(SolidError::invalid_input(OP, "a limit is not finite"));
+                    }
+                    at
+                }
+            };
+            places.push(self.local(at)[0]);
+        }
+        let reach = places.iter().fold(self.radius, |m, s| m.max(s.abs()));
+        let floor = 1e-9 * (1.0 + reach);
+        let (shift, start, end) = match places[..] {
+            [] => return Ok(self),
+            [s] if s.abs() <= floor => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a single limit on the line the bend leaves in place gives it no side to \
+                     bend: move the limit, or give a second one",
+                ));
+            }
+            [s] if s < 0.0 => (0.0, Some(s), None),
+            [s] => (0.0, None, Some(s)),
+            [a, b] => {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if hi - lo <= floor {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "the two limits are at the same place along the part: nothing is left to \
+                         bend between them",
+                    ));
+                }
+                let shift = if hi < 0.0 {
+                    hi
+                } else if lo > 0.0 {
+                    lo
+                } else {
+                    0.0
+                };
+                (shift, Some(lo - shift), Some(hi - shift))
+            }
+            _ => return Err(SolidError::invalid_input(OP, "too many limits")),
+        };
+        Ok(Self {
+            origin: combine(&[(1.0, self.origin), (shift, t)]),
+            start,
+            end,
+            ..self
+        })
+    }
+
+    /// Where a limited bend starts and ends along the part (`s`; `None` where it is open).
+    #[must_use]
+    pub fn span(&self) -> (Option<f64>, Option<f64>) {
+        (self.start, self.end)
+    }
+
+    /// The planes square to the part's direction where a limited bend starts and ends that cut
+    /// a body inside the box `lo`..`hi`: those the box reaches past on both sides by more than
+    /// rounding. Each reaches past the box.
+    #[must_use]
+    pub fn cut_planes(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<CutPlane> {
+        let (mut s_lo, mut s_hi, mut reach) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+        for corner in 0..8_u32 {
+            let pick = |d: u32, l: f64, h: f64| if corner >> d & 1 == 0 { l } else { h };
+            let c = [
+                pick(0, lo[0], hi[0]),
+                pick(1, lo[1], hi[1]),
+                pick(2, lo[2], hi[2]),
+            ];
+            let s = self.local(c)[0];
+            s_lo = s_lo.min(s);
+            s_hi = s_hi.max(s);
+            reach = reach.max(norm(combine(&[(1.0, c), (-1.0, self.origin)])));
+        }
+        if !(s_lo.is_finite() && s_hi.is_finite() && reach.is_finite()) {
+            return Vec::new();
+        }
+        let gap = 1e-9 * (1.0 + reach);
+        let half = 2.0 * reach + 1.0;
+        let t = self.col(0);
+        [self.start, self.end]
+            .into_iter()
+            .flatten()
+            .filter(|&s| s_lo < s - gap && s_hi > s + gap)
+            .map(|s| CutPlane {
+                origin: combine(&[(1.0, self.origin), (s, t)]),
+                u_axis: self.col(1),
+                v_axis: self.col(2),
+                domain: [-half, half],
+            })
+            .collect()
+    }
+
+    /// This bend's map for one piece.
+    fn as_piece(&self, piece: Piece) -> Self {
+        Self { piece, ..*self }
+    }
+
+    /// The slab `s` from `lo` to `hi` that the bend bends (open ends infinite).
+    fn slab(&self) -> (f64, f64) {
+        (
+            self.start.unwrap_or(f64::NEG_INFINITY),
+            self.end.unwrap_or(f64::INFINITY),
+        )
+    }
+
+    /// The piece that maps the slice at `s`: its own, or for the whole bend the one whose slab
+    /// holds `s`.
+    fn piece_at(&self, s: f64) -> Piece {
+        let (lo, hi) = self.slab();
+        match self.piece {
+            Piece::Whole if s < lo => Piece::Before,
+            Piece::Whole if s > hi => Piece::After,
+            Piece::Whole => Piece::Within,
+            p => p,
+        }
+    }
+
+    /// Where the rigid piece `piece` leaves the bend: the start before it, the end after it;
+    /// `None` for the bend itself, or an open side.
+    fn rigid_at(&self, piece: Piece) -> Option<f64> {
+        match piece {
+            Piece::Before => self.start,
+            Piece::After => self.end,
+            Piece::Within | Piece::Whole => None,
+        }
+    }
+
+    /// The angle the slice at `s` turns by.
+    fn phi_at(&self, s: f64) -> f64 {
+        let piece = self.piece_at(s);
+        self.rigid_at(piece).unwrap_or(s) / self.radius
+    }
+
+    /// The bent point of local coordinates `l`, by the piece that maps its slice.
+    fn mapped(&self, l: [f64; 3]) -> [f64; 3] {
+        let [s, d, w] = l;
+        match self.rigid_at(self.piece_at(s)) {
+            Some(at) => {
+                let along = self.turn_vector(at / self.radius, self.col(0));
+                combine(&[(1.0, self.bend_local([at, d, w])), (s - at, along)])
+            }
+            None => self.bend_local(l),
+        }
+    }
+
+    /// The parts of the local `s` interval in each piece's slab, with the piece: one for a
+    /// piece of its own, up to three for the whole bend.
+    fn slabs(&self, s: Ivl) -> Vec<(Piece, Ivl)> {
+        if self.piece != Piece::Whole {
+            return vec![(self.piece, s)];
+        }
+        let (lo, hi) = self.slab();
+        let mut out = Vec::with_capacity(3);
+        if s.lo < lo {
+            out.push((Piece::Before, Ivl::new(s.lo, s.hi.min(lo))));
+        }
+        if s.hi >= lo && s.lo <= hi {
+            out.push((Piece::Within, Ivl::new(s.lo.max(lo), s.hi.min(hi))));
+        }
+        if s.hi > hi {
+            out.push((Piece::After, Ivl::new(s.lo.max(hi), s.hi)));
+        }
+        out
+    }
+
+    /// The image of the local box `x` of one piece's slab, as local components about the
+    /// origin, enclosed.
+    fn piece_image(&self, piece: Piece, x: &[Ivl; 3]) -> [Ivl; 3] {
+        let r = Ivl::from(self.radius);
+        if let Some(at) = self.rigid_at(piece) {
+            let (sn, cs) = sin_cos_certified(Ivl::from(at) / r);
+            let u = x[0] - Ivl::from(at);
+            return [
+                r * sn + u * cs - x[1] * sn,
+                r - r * cs + u * sn + x[1] * cs,
+                x[2],
+            ];
+        }
+        let (sn, cs, rho) = self.parts(x);
+        [rho * sn, r - rho * cs, x[2]]
+    }
+
+    /// The local Jacobian of one piece over the local box `x` of its slab.
+    fn piece_jacobian(&self, piece: Piece, x: &[Ivl; 3]) -> [[Ivl; 3]; 3] {
+        if let Some(at) = self.rigid_at(piece) {
+            let (sn, cs) = sin_cos_certified(Ivl::from(at) / Ivl::from(self.radius));
+            let (z, one) = (Ivl::from(0.0), Ivl::from(1.0));
+            return [[cs, z - sn, z], [sn, cs, z], [z, z, one]];
+        }
+        let (sn, cs, rho) = self.parts(x);
+        self.local_jacobian(sn, cs, rho)
+    }
+
+    /// The one piece the local box `x` lies in, `None` where it crosses a plane the bend
+    /// starts or ends at.
+    fn single_piece(&self, x: &[Ivl; 3]) -> Option<Piece> {
+        match self.slabs(x[0])[..] {
+            [(piece, _)] => Some(piece),
+            _ => None,
+        }
     }
 
     /// The neutral radius.
@@ -342,21 +673,19 @@ impl SpaceMap for BendMap {
     }
 
     fn map_point(&self, _k: &Kernel, p: Point3) -> Result<Point3> {
-        let [s, d, w] = self.local([p.x, p.y, p.z]);
-        let rho = self.radius - d;
-        if rho.is_nan() || rho <= 0.0 {
-            return Err(SolidError::invalid_input(
-                OP,
-                "the bend is tighter than the part: some of it lies on or past the bend axis; \
-                 use a larger radius, or a neutral plane nearer that side of the part",
-            ));
+        let l = self.local([p.x, p.y, p.z]);
+        // Only the bending slab must stay this side of the axis: the rest moves rigidly.
+        if self.rigid_at(self.piece_at(l[0])).is_none() {
+            let rho = self.radius - l[1];
+            if rho.is_nan() || rho <= 0.0 {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "the bend is tighter than the part: some of it lies on or past the bend axis; \
+                     use a larger radius, or a neutral plane nearer that side of the part",
+                ));
+            }
         }
-        let phi = s / self.radius;
-        let local = [rho * det::sin(phi), self.radius - rho * det::cos(phi), w];
-        let mut out = [0.0; 3];
-        for ((o, origin), [b0, b1, b2]) in out.iter_mut().zip(self.origin).zip(self.basis) {
-            *o = origin + local[0] * b0 + local[1] * b1 + local[2] * b2;
-        }
+        let out = self.mapped(l);
         if !out.iter().all(|c| c.is_finite()) {
             return Err(SolidError::invalid_input(
                 OP,
@@ -366,12 +695,24 @@ impl SpaceMap for BendMap {
         Ok(Point3::new(out[0], out[1], out[2]))
     }
 
+    /// Over a box that crosses a plane the bend starts or ends at, the hull of each piece's
+    /// image of its part of the box.
     fn enclose_box(&self, _k: &Kernel, p_box: Box3) -> Result<Option<Box3>> {
         let Some(x) = self.local_box(p_box) else {
             return Ok(None);
         };
-        let (s, c, rho) = self.parts(&x);
-        let v = self.world([rho * s, Ivl::from(self.radius) - rho * c, x[2]]);
+        let mut hull: Option<[Ivl; 3]> = None;
+        for (piece, s) in self.slabs(x[0]) {
+            let v = self.piece_image(piece, &[s, x[1], x[2]]);
+            hull = Some(match hull {
+                Some([h0, h1, h2]) => [h0.hull(v[0]), h1.hull(v[1]), h2.hull(v[2])],
+                None => v,
+            });
+        }
+        let Some(v) = hull else {
+            return Ok(None);
+        };
+        let v = self.world(v);
         let [o0, o1, o2] = self.origin;
         let [v0, v1, v2] = v;
         let out = [
@@ -385,14 +726,33 @@ impl SpaceMap for BendMap {
             .then_some(out))
     }
 
+    /// Over a box that crosses a plane the bend starts or ends at, the hull of the pieces'
+    /// Jacobians: the map is continuous and smooth piece by piece, so the hull still encloses
+    /// every difference quotient.
     fn enclose_jet(&self, _k: &Kernel, p_box: Box3) -> Result<Option<JetEnclosure>> {
         let Some(x) = self.local_box(p_box) else {
             return Ok(None);
         };
-        let (s, c, rho) = self.parts(&x);
-        let j = self
-            .in_world(&self.local_jacobian(s, c, rho))
-            .map(|row| row.map(pair));
+        let mut hull: Option<[[Ivl; 3]; 3]> = None;
+        for (piece, s) in self.slabs(x[0]) {
+            let m = self.piece_jacobian(piece, &[s, x[1], x[2]]);
+            hull = Some(match hull {
+                Some(h) => {
+                    let mut out = h;
+                    for (row, m_row) in out.iter_mut().zip(m) {
+                        for (v, w) in row.iter_mut().zip(m_row) {
+                            *v = v.hull(w);
+                        }
+                    }
+                    out
+                }
+                None => m,
+            });
+        }
+        let Some(local) = hull else {
+            return Ok(None);
+        };
+        let j = self.in_world(&local).map(|row| row.map(pair));
         if !j
             .iter()
             .flatten()
@@ -411,6 +771,15 @@ impl SpaceMap for BendMap {
         let Some(x) = self.local_box(p_box) else {
             return Ok(None);
         };
+        // Across a plane the bend starts or ends at, the curvature jumps: no second jet. A
+        // rigid piece has none but zero.
+        match self.single_piece(&x) {
+            None => return Ok(None),
+            Some(piece) if self.rigid_at(piece).is_some() => {
+                return Ok(Some((j, [[[(0.0, 0.0); 3]; 3]; 3])));
+            }
+            Some(_) => {}
+        }
         let (s, c, rho) = self.parts(&x);
         let r = Ivl::from(self.radius);
         let r2 = r * r;
@@ -461,6 +830,13 @@ impl SpaceMap for BendMap {
         let Some(x) = self.local_box(p_box) else {
             return Ok(None);
         };
+        // (The second jet above is only given over one piece.)
+        if self
+            .single_piece(&x)
+            .is_some_and(|piece| self.rigid_at(piece).is_some())
+        {
+            return Ok(Some((j, h, [[[[(0.0, 0.0); 3]; 3]; 3]; 3])));
+        }
         let (s, c, rho) = self.parts(&x);
         let r = Ivl::from(self.radius);
         let (r2, r3) = (r * r, r * r * r);
@@ -559,6 +935,64 @@ impl SpaceMap for BendMap {
         let dirs = vec![n, self.col(2)];
         Ok((lip.is_finite() && d_lo.is_finite() && d_hi.is_finite()).then_some((dirs, lip)))
     }
+
+    /// Before, within and after, for a limited bend; none for one that bends all the way,
+    /// which is smooth everywhere.
+    fn pieces(&self) -> Vec<Box<dyn SpaceMap + '_>> {
+        if self.piece != Piece::Whole || (self.start.is_none() && self.end.is_none()) {
+            return Vec::new();
+        }
+        [Piece::Before, Piece::Within, Piece::After]
+            .into_iter()
+            .map(|p| Box::new(self.as_piece(p)) as Box<dyn SpaceMap>)
+            .collect()
+    }
+
+    /// A piece differs from the bend only past the slab it holds. There both start from the
+    /// same slice, at the limit `e`, and one runs on straight while the other turns at `1 / R`
+    /// (for at most the stretch the bend bends). A point at `u = |s - e|` past it and depth
+    /// `d` is then apart by at most `dphi (u + |d|)`, with `dphi` the most the two slices'
+    /// angles differ there: the paths along the part differ in direction by at most `dphi`
+    /// all the way, and so do the depth directions.
+    fn piece_gap(&self, piece: usize, p_box: Box3) -> Option<f64> {
+        if self.piece != Piece::Whole {
+            return None;
+        }
+        let x = self.local_box(p_box)?;
+        let (s, depth) = (x[0], Ivl::from(x[1].mag()));
+        let (lo, hi) = self.slab();
+        let r = Ivl::from(self.radius);
+        // `dphi (u + |d|)` past a limit by the stretch `u` from `u0` to `u1`, with the angles
+        // apart by up to `dphi`, the bend's turn from `p0` to `p1`; zero where the box does not
+        // reach past the limit.
+        let apart = |(u0, u1): (f64, f64), (p0, p1): (f64, f64)| -> Ivl {
+            if u1.partial_cmp(&u0) != Some(std::cmp::Ordering::Greater) {
+                return Ivl::from(0.0);
+            }
+            let u = Ivl::from(u1) - Ivl::from(u0);
+            let dphi = (Ivl::from(p1) - Ivl::from(p0)) / r;
+            Ivl::from(dphi.mag()) * (u + depth)
+        };
+        let gap = match piece {
+            // Before the start, rigid: the bend turns on past the start, up to its end.
+            0 => {
+                let start = self.start?;
+                apart((start, s.hi), (start, s.hi.min(hi))).hi
+            }
+            // The bend itself, which turns on where the bend runs straight: before the start and
+            // after the end.
+            1 => apart((s.lo, lo), (s.lo, lo))
+                .hi
+                .max(apart((hi, s.hi), (hi, s.hi)).hi),
+            // After the end, rigid: the bend turns on back past the end, down to its start.
+            2 => {
+                let end = self.end?;
+                apart((s.lo, end), (s.lo.max(lo), end)).hi
+            }
+            _ => return None,
+        };
+        gap.is_finite().then_some(gap)
+    }
 }
 
 /// Samples per side of the grid the exact route checks an image on.
@@ -601,6 +1035,16 @@ impl BendMap {
     ) -> Result<Option<Surface>> {
         use crate::surface::surface::p2::SurfaceKind;
 
+        // A piece past a limit moves rigidly, as the slice at the limit; the whole of a limited
+        // bend has no one image (its faces are each mapped by their piece).
+        if let Some(at) = self.rigid_at(self.piece) {
+            let mut image = surface.clone();
+            image.transform(k, &self.slice_turn(at)?, None)?;
+            return self.checked(k, surface, domain, image, &ImageParams::Same);
+        }
+        if self.piece == Piece::Whole && (self.start.is_some() || self.end.is_some()) {
+            return Ok(None);
+        }
         let t = self.col(0);
         let r = self.radius;
         if let SurfaceKind::Plane(plane) = surface.kind() {
@@ -711,6 +1155,14 @@ impl BendMap {
         curve: &Curve,
         interval: Extent1d,
     ) -> Result<Option<(Curve, Extent1d)>> {
+        // As for faces ([`BendMap::exact_image`]): a rigid piece turns the edge, the whole of a
+        // limited bend gives none.
+        if let Some(at) = self.rigid_at(self.piece) {
+            return self.checked_edge(k, curve, interval, at);
+        }
+        if self.piece == Piece::Whole && (self.start.is_some() || self.end.is_some()) {
+            return Ok(None);
+        }
         let Some(base) = curve.b_spline_base() else {
             return Ok(None);
         };
@@ -740,7 +1192,7 @@ impl BendMap {
         }
         let bent_at = |t: f64| -> Result<[f64; 3]> {
             let p = curve.evaluate_point(k, t)?;
-            Ok(self.bend_local(self.local([p.x, p.y, p.z])))
+            Ok(self.mapped(self.local([p.x, p.y, p.z])))
         };
         let near = |q: Point3, want: [f64; 3]| {
             norm(combine(&[(1.0, [q.x, q.y, q.z]), (-1.0, want)])) <= eps
@@ -826,6 +1278,36 @@ impl BendMap {
             }
         }
         Ok(Some((image, span)))
+    }
+
+    /// `curve` over `interval` turned rigidly as the slice at `at`, when at a row of its points
+    /// the turned edge holds the bent points (the edge lies in that rigid piece).
+    fn checked_edge(
+        &self,
+        k: &Kernel,
+        curve: &Curve,
+        interval: Extent1d,
+        at: f64,
+    ) -> Result<Option<(Curve, Extent1d)>> {
+        let (t0, t1) = (interval.min(), interval.max());
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return Ok(None);
+        }
+        let mut image = curve.clone();
+        image.transform(k, &self.slice_turn(at)?, None)?;
+        for j in 0..=EXACT_SAMPLES {
+            let t = t0 + (t1 - t0) * f64::from(j) / f64::from(EXACT_SAMPLES);
+            let p = curve.evaluate_point(k, t)?;
+            let l = self.local([p.x, p.y, p.z]);
+            let want = self.mapped(l);
+            let q = image.evaluate_point(k, t)?;
+            let reach = l.iter().fold(1.0 + self.radius, |m, v| m.max(v.abs()));
+            let gap = norm(combine(&[(1.0, [q.x, q.y, q.z]), (-1.0, want)]));
+            if gap.is_nan() || gap > 1e-9 * reach {
+                return Ok(None);
+            }
+        }
+        Ok(Some((image, interval)))
     }
 
     /// The rigid turn of the slice at `s` about the axis by `s / R`, as a placement (the
@@ -924,9 +1406,9 @@ impl BendMap {
                 let p = surface.evaluate_point(k, uv)?;
                 let nrm = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
                 let l = self.local([p.x, p.y, p.z]);
-                let bent = self.bend_local(l);
+                let bent = self.mapped(l);
                 reach = l.iter().chain(&bent).fold(reach, |m, v| m.max(v.abs()));
-                let phi = l[0] / self.radius;
+                let phi = self.phi_at(l[0]);
                 samples.push((
                     uv,
                     [p.x, p.y, p.z],
@@ -1038,9 +1520,11 @@ fn combine(terms: &[(f64, [f64; 3])]) -> [f64; 3] {
 ///
 /// [`SolidError::InvalidInput`] when it does.
 pub fn check_turn(map: &BendMap, points: impl IntoIterator<Item = [f64; 3]>) -> Result<()> {
+    // Only the slab a limited bend bends turns: the rest runs on straight.
+    let (start, end) = map.slab();
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for p in points {
-        let s = map.local(p)[0];
+        let s = map.local(p)[0].max(start).min(end);
         lo = lo.min(s);
         hi = hi.max(s);
     }
@@ -1633,5 +2117,349 @@ mod tests {
         let exact = std::f64::consts::PI * 100.0 * 1.2 * (1.0 + 0.6 / 30.0);
         let volume = brep_volume_default(&k, &mut bent, 1e-9).unwrap();
         assert!((volume - exact).abs() < 0.05, "volume {volume} vs {exact}");
+    }
+
+    /// The canonical bend (plane y = 0, normal +y, axis +z, so `t` is +x) at radius 10, from
+    /// `s = -5` (a point) to `s = 8` (a plane square to x).
+    fn limited_canonical() -> BendMap {
+        BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 10.0)
+            .unwrap()
+            .limited(&[
+                Limit::Point {
+                    at: [-5.0, 3.0, 1.0],
+                },
+                Limit::Plane {
+                    origin: [8.0, -2.0, 4.0],
+                    normal: [-1.0, 0.0, 0.0],
+                },
+            ])
+            .unwrap()
+    }
+
+    /// Where a limited bend runs on straight: at depth `d` and `u` past the limit at angle
+    /// `phi`, `(rho sin phi + u cos phi, R - rho cos phi + u sin phi)` with `rho = R - d`.
+    /// Within the limits it is the bend; the line through the origin stays put; past each limit
+    /// the point is where the slice at the limit takes it. The map's slope along the part has
+    /// the same direction on both sides of each limit, and on the neutral plane the same
+    /// length too; at depth `d` the bend's side is `rho / R` times the straight side's.
+    #[test]
+    fn a_limited_bend_runs_on_straight_past_its_limits() {
+        let k = Kernel::default();
+        let r = 10.0;
+        let m = limited_canonical();
+        assert_eq!(m.span(), (Some(-5.0), Some(8.0)));
+        let whole = BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], r).unwrap();
+        let at = |m: &BendMap, p: [f64; 3]| {
+            let q = m.map_point(&k, Point3::new(p[0], p[1], p[2])).unwrap();
+            [q.x, q.y, q.z]
+        };
+        assert!(close(
+            m.map_point(&k, Point3::new(0.0, 0.0, 3.0)).unwrap(),
+            [0.0, 0.0, 3.0],
+            1e-12
+        ));
+        for p in [[4.0, -1.0, 2.0], [-4.5, 0.5, -1.0], [7.9, -0.3, 0.0]] {
+            let q = at(&whole, p);
+            assert!(close(
+                m.map_point(&k, Point3::new(p[0], p[1], p[2])).unwrap(),
+                q,
+                1e-12
+            ));
+        }
+        let straight = |e: f64, s: f64, d: f64, w: f64| {
+            let (phi, u, rho) = (e / r, s - e, r - d);
+            [
+                rho * det::sin(phi) + u * det::cos(phi),
+                r - rho * det::cos(phi) + u * det::sin(phi),
+                w,
+            ]
+        };
+        for (s, d, w) in [
+            (11.0, -1.2, 0.5),
+            (30.0, 2.0, -3.0),
+            (-9.0, -0.6, 1.0),
+            (-40.0, 1.0, 0.0),
+        ] {
+            let e = if s > 0.0 { 8.0 } else { -5.0 };
+            let want = straight(e, s, d, w);
+            assert!(
+                close(m.map_point(&k, Point3::new(s, d, w)).unwrap(), want, 1e-12),
+                "{s} {d}"
+            );
+        }
+        // Past the axis is no trouble where the part runs straight: it only moves.
+        assert!(m.map_point(&k, Point3::new(20.0, 15.0, 0.0)).is_ok());
+        assert!(m.map_point(&k, Point3::new(2.0, 15.0, 0.0)).is_err());
+        // The slope along the part, a hair each side of each limit.
+        let h = 1e-6;
+        for e in [-5.0, 8.0] {
+            for d in [-1.0, 0.0, 1.5] {
+                let slope = |s: f64| {
+                    let (a, b) = (at(&m, [s - h, d, 0.0]), at(&m, [s + h, d, 0.0]));
+                    [0, 1, 2].map(|i| (b[i] - a[i]) / (2.0 * h))
+                };
+                let (inside, outside) = if e > 0.0 {
+                    (slope(e - 1e-3), slope(e + 1e-3))
+                } else {
+                    (slope(e + 1e-3), slope(e - 1e-3))
+                };
+                let stretch = (r - d) / r;
+                for i in 0..3 {
+                    assert!(
+                        (inside[i] - stretch * outside[i]).abs() < 2e-3,
+                        "at {e}, depth {d}: {inside:?} {outside:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A single limit bends from it towards the line that stays put and on past it; two on one
+    /// side of that line keep the straight part that holds it in place, and the bend starts at
+    /// the nearer one.
+    #[test]
+    fn a_limited_bend_takes_its_side_from_the_line_that_stays_put() {
+        let k = Kernel::default();
+        let r = 10.0;
+        let base = BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], r).unwrap();
+        let point = |s: f64| Limit::Point { at: [s, 0.0, 0.0] };
+        assert_eq!(
+            base.limited(&[point(-5.0)]).unwrap().span(),
+            (Some(-5.0), None)
+        );
+        assert_eq!(
+            base.limited(&[point(6.0)]).unwrap().span(),
+            (None, Some(6.0))
+        );
+        assert_eq!(base.limited(&[]).unwrap(), base);
+        // Two at s = 3 and 9: the part below 3 stays put, and 9 - 3 bends from there.
+        let m = base.limited(&[point(9.0), point(3.0)]).unwrap();
+        assert_eq!(m.span(), (Some(0.0), Some(6.0)));
+        for p in [[1.0, 0.5, 0.0], [-4.0, -1.0, 2.0], [3.0, 0.0, 0.0]] {
+            assert!(close(
+                m.map_point(&k, Point3::new(p[0], p[1], p[2])).unwrap(),
+                p,
+                1e-12
+            ));
+        }
+        // 2 past the start, at depth 0: on the circle about (3, R).
+        let phi: f64 = 0.2;
+        let want = [3.0 + r * det::sin(phi), r - r * det::cos(phi), 0.0];
+        assert!(close(
+            m.map_point(&k, Point3::new(5.0, 0.0, 0.0)).unwrap(),
+            want,
+            1e-12
+        ));
+        // And mirrored: two at -3 and -9 keep the part above -3.
+        let m = base.limited(&[point(-9.0), point(-3.0)]).unwrap();
+        assert_eq!(m.span(), (Some(-6.0), Some(0.0)));
+        assert!(close(
+            m.map_point(&k, Point3::new(-1.0, 0.3, 0.0)).unwrap(),
+            [-1.0, 0.3, 0.0],
+            1e-12
+        ));
+        let want = [-3.0 - r * det::sin(phi), r - r * det::cos(phi), 0.0];
+        assert!(close(
+            m.map_point(&k, Point3::new(-5.0, 0.0, 0.0)).unwrap(),
+            want,
+            1e-12
+        ));
+    }
+
+    /// A limit must be square to the part's direction: a plane whose normal runs along it, a
+    /// line across it, or any point. At most two, not one on the line that stays put, not two at
+    /// one place, and finite.
+    #[test]
+    fn a_limited_bend_refuses_bad_limits() {
+        let base = BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 10.0).unwrap();
+        let plane = |normal: [f64; 3]| Limit::Plane {
+            origin: [4.0, 0.0, 0.0],
+            normal,
+        };
+        let line = |dir: [f64; 3]| Limit::Line {
+            origin: [4.0, 0.0, 0.0],
+            dir,
+        };
+        let point = |s: f64| Limit::Point { at: [s, 0.0, 0.0] };
+        for ok in [
+            vec![plane([2.0, 0.0, 0.0])],
+            vec![plane([-1.0, 1e-14, 0.0])],
+            vec![line([0.0, 1.0, 1.0])],
+            vec![point(-1.0), point(1.0)],
+        ] {
+            assert!(base.limited(&ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            vec![plane([1.0, 1e-6, 0.0])],
+            vec![plane([0.0, 1.0, 0.0])],
+            vec![plane([0.0; 3])],
+            vec![line([1.0, 0.0, 0.0])],
+            vec![line([1e-6, 1.0, 0.0])],
+            vec![point(0.0)],
+            vec![point(2.0), point(2.0)],
+            vec![point(-1.0), point(1.0), point(2.0)],
+            vec![point(f64::NAN)],
+        ] {
+            assert!(base.limited(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Over boxes that cross a limit, the box and Jacobian enclosures contain the map and its
+    /// central differences at sample points; there is no second jet across a limit, and a
+    /// box past one has a zero second and third jet.
+    #[test]
+    fn a_limited_bends_enclosures_contain_samples_across_its_limits() {
+        let k = Kernel::default();
+        let m = limited_canonical();
+        let f = |q: [f64; 3]| {
+            let r = m.map_point(&k, Point3::new(q[0], q[1], q[2])).unwrap();
+            [r.x, r.y, r.z]
+        };
+        let e = 1e-5;
+        for bx in [
+            [(6.0, 11.0), (-1.5, 0.5), (0.0, 2.0)],
+            [(-7.0, -3.0), (-0.5, 1.0), (-1.0, 1.0)],
+            [(-7.0, 12.0), (-1.0, 1.0), (0.0, 0.0)],
+        ] {
+            let out = m.enclose_box(&k, bx).unwrap().unwrap();
+            let (j, slack) = m.enclose_jet(&k, bx).unwrap().unwrap();
+            assert_eq!(slack, [(0.0, 0.0); 3]);
+            assert!(m.enclose_second_jet(&k, bx).unwrap().is_none(), "{bx:?}");
+            for a in 0..=6 {
+                for b in 0..=2 {
+                    for c in 0..=2 {
+                        let along = |(lo, hi): (f64, f64), i: i32, n: f64| {
+                            lo + (hi - lo) * f64::from(i) / n
+                        };
+                        let p = [
+                            along(bx[0], a, 6.0),
+                            along(bx[1], b, 2.0),
+                            along(bx[2], c, 2.0),
+                        ];
+                        let v = f(p);
+                        for i in 0..3 {
+                            assert!(
+                                out[i].0 - 1e-12 <= v[i] && v[i] <= out[i].1 + 1e-12,
+                                "{p:?} {i}"
+                            );
+                        }
+                        for col in 0..3 {
+                            let (mut pp, mut pm) = (p, p);
+                            pp[col] += e;
+                            pm[col] -= e;
+                            let (vp, vm) = (f(pp), f(pm));
+                            for row in 0..3 {
+                                let d = (vp[row] - vm[row]) / (2.0 * e);
+                                let (lo, hi) = j[row][col];
+                                assert!(
+                                    lo - 1e-6 <= d && d <= hi + 1e-6,
+                                    "J[{row}][{col}] {d} not in [{lo}, {hi}] at {p:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let past: Box3 = [(9.0, 12.0), (-1.0, 1.0), (0.0, 1.0)];
+        let (_, h, t) = m.enclose_third_jet(&k, past).unwrap().unwrap();
+        assert!(h.iter().flatten().flatten().all(|&v| v == (0.0, 0.0)));
+        assert!(t
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .all(|&v| v == (0.0, 0.0)));
+        // Within the limits, the bend's own jets.
+        let within: Box3 = [(1.0, 3.0), (-1.0, 1.0), (0.0, 1.0)];
+        let whole = BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 10.0).unwrap();
+        assert_eq!(
+            m.enclose_third_jet(&k, within).unwrap(),
+            whole.enclose_third_jet(&k, within).unwrap()
+        );
+    }
+
+    /// Each piece differs from the limited bend by no more than its gap over a box, at sample
+    /// points of boxes across a limit; a box within a piece's slab has a gap of zero for it,
+    /// and a piece past an open side is none.
+    #[test]
+    fn a_limited_bends_piece_gaps_bound_its_pieces() {
+        let k = Kernel::default();
+        let m = limited_canonical();
+        let pieces = m.pieces();
+        assert_eq!(pieces.len(), 3);
+        let at = |map: &dyn SpaceMap, p: [f64; 3]| {
+            let q = map.map_point(&k, Point3::new(p[0], p[1], p[2])).unwrap();
+            [q.x, q.y, q.z]
+        };
+        for bx in [
+            [(6.0, 11.0), (-1.5, 0.5), (0.0, 2.0)],
+            [(-7.0, -3.0), (-0.5, 1.0), (-1.0, 1.0)],
+            [(-7.0, 12.0), (-1.0, 1.0), (0.0, 0.0)],
+        ] {
+            for (i, piece) in pieces.iter().enumerate() {
+                let gap = m.piece_gap(i, bx).unwrap();
+                let mut worst = 0.0_f64;
+                for a in 0..=10 {
+                    for b in 0..=2 {
+                        let s = bx[0].0 + (bx[0].1 - bx[0].0) * f64::from(a) / 10.0;
+                        let d = bx[1].0 + (bx[1].1 - bx[1].0) * f64::from(b) / 2.0;
+                        let p = [s, d, bx[2].0];
+                        let (x, y) = (at(piece.as_ref(), p), at(&m, p));
+                        worst = worst.max(norm(combine(&[(1.0, x), (-1.0, y)])));
+                    }
+                }
+                assert!(
+                    worst <= gap + 1e-12,
+                    "piece {i} over {bx:?}: {worst} > {gap}"
+                );
+            }
+        }
+        assert_eq!(
+            m.piece_gap(2, [(9.0, 12.0), (-1.0, 1.0), (0.0, 1.0)]),
+            Some(0.0)
+        );
+        assert_eq!(
+            m.piece_gap(1, [(-4.0, 7.0), (-1.0, 1.0), (0.0, 1.0)]),
+            Some(0.0)
+        );
+        assert_eq!(
+            m.piece_gap(0, [(-9.0, -6.0), (-1.0, 1.0), (0.0, 1.0)]),
+            Some(0.0)
+        );
+        let open = BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 10.0)
+            .unwrap()
+            .limited(&[Limit::Point {
+                at: [4.0, 0.0, 0.0],
+            }])
+            .unwrap();
+        assert_eq!(
+            open.piece_gap(0, [(1.0, 2.0), (0.0, 0.0), (0.0, 0.0)]),
+            None
+        );
+        // A bend that bends all the way is one smooth piece.
+        let whole = BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 10.0).unwrap();
+        assert!(whole.pieces().is_empty());
+    }
+
+    /// The planes a limited bend cuts a body at are those of its limits that the body reaches
+    /// past on both sides; and only the slab it bends counts towards a full turn.
+    #[test]
+    fn a_limited_bend_cuts_at_its_limits_and_turns_only_between_them() {
+        let m = limited_canonical();
+        let planes = m.cut_planes([-6.0, -1.0, -1.0], [9.0, 1.0, 1.0]);
+        let at: Vec<f64> = planes.iter().map(|p| p.origin[0]).collect();
+        assert_eq!(at, vec![-5.0, 8.0]);
+        for p in &planes {
+            assert!(dot(cross(p.u_axis, p.v_axis), [1.0, 0.0, 0.0]).abs() > 1.0 - 1e-12);
+        }
+        assert_eq!(m.cut_planes([-4.0, -1.0, -1.0], [9.0, 1.0, 1.0]).len(), 1);
+        assert!(m.cut_planes([-4.0, -1.0, -1.0], [7.0, 1.0, 1.0]).is_empty());
+        let whole = BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 10.0).unwrap();
+        assert!(whole.cut_planes([-100.0; 3], [100.0; 3]).is_empty());
+        // A part 200 long, more than a turn at radius 10, bends 13 of it.
+        let ends = [[-100.0, 0.0, 0.0], [100.0, 0.0, 0.0]];
+        assert!(check_turn(&m, ends).is_ok());
+        assert!(check_turn(&whole, ends).is_err());
     }
 }

@@ -1,5 +1,6 @@
 //! `body.bend`: bend bodies round an axis line, keeping lengths on a neutral plane parallel to
-//! it. The radius is the axis's distance from the plane; the reply's `note` gives it.
+//! it. The radius is the axis's distance from the plane; the reply's `note` gives it. Up to two
+//! limits stop the bend along the part, which runs on straight past them.
 
 use serde_json::{Value, json};
 use solidcraft_doc::{AxisRef, BendNeutral, BodyName, Expr, FeatureKind};
@@ -20,7 +21,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.bend", "Bend Body
     .contract(&CONTRACT)
     .output(output_schema_for::<FeatureResult>)
     .params(
-        "bodies: [body names]; axis: the bend axis line: X|Y|Z, a construction axis, {origin, dir}, {edge: [x,y,z]} (a straight or round edge), {face: [x,y,z]} (a cylinder, cone or torus) or {curve, sketch} (a circle, arc or line of a sketch; a circle's radius is not used); neutral: the neutral plane, parallel to the axis: XY|XZ|YZ, a construction plane, {origin, normal}, {face: [x,y,z]} or {curve, sketch} (a sketch line: the plane through it along the axis); tolerance?: length or expr (default 0.005 mm). The radius is the axis's distance from the neutral plane, and the bend goes towards the axis",
+        "bodies: [body names]; axis: the bend axis line: X|Y|Z, a construction axis, {origin, dir}, {edge: [x,y,z]} (a straight or round edge), {face: [x,y,z]} (a cylinder, cone or torus) or {curve, sketch} (a circle, arc or line of a sketch; a circle's radius is not used); neutral: the neutral plane, parallel to the axis: XY|XZ|YZ, a construction plane, {origin, normal}, {face: [x,y,z]} or {curve, sketch} (a sketch line: the plane through it along the axis); first_limit?, second_limit?: where the bend stops along the part, each optional and in either order, each square to the way the part runs round the bend: a flat face {face: [x,y,z]} or a plane {plane: XY|name|{origin, normal}}, a line in such a plane ({edge: [x,y,z]}, {sketch, curve} or {axis: name}), or a point it goes through ({vertex|point: [x,y,z]}, {sketch, point} or {construct_point: name}); past a limit the part runs on straight, tangent to the bend. One limit bends from it towards the line the bend leaves in place and on past it; two bend between them (when both are on one side of that line, the straight part holding it stays put). Default: none, the bend runs all the way; tolerance?: length or expr (default 0.005 mm). The radius is the axis's distance from the neutral plane, and the bend goes towards the axis",
     )];
 
 fn bend_body(s: &mut Session, p: &Value) -> Result<Value> {
@@ -62,9 +63,14 @@ fn bend_body(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked here, so a plane that is not parallel to the axis is refused in its own words, and
     // the radius it gives is reported.
     let radius = solidcraft_doc::bend_radius(&s.doc, &s.model.state(), s.active_component, &axis, &neutral).map_err(|e| bad(cmd, e.to_string()))?;
+    let limit = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => super::construct::geo(s, Some(v), cmd, key).map(Some),
+    };
+    let (first_limit, second_limit) = (limit("first_limit")?, limit("second_limit")?);
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::from("0.005 mm"));
     let bodies = bodies.into_iter().map(BodyName::from).collect();
-    let mut out = add_feature(s, p, FeatureKind::BendBody { bodies, axis, neutral: Some(neutral), tolerance })?;
+    let mut out = add_feature(s, p, FeatureKind::BendBody { bodies, axis, neutral: Some(neutral), first_limit, second_limit, tolerance })?;
     if let Some(o) = out.as_object_mut()
         && o.get("note").is_none_or(Value::is_null)
     {
@@ -290,6 +296,107 @@ mod tests {
         ] {
             assert!(s.execute("body.bend", &p).is_err(), "accepted {p}");
             assert!(s.model.state().body("Plate").is_some());
+        }
+    }
+
+    /// A 30 x 1.2 x 8 plate on the neutral plane (x from -10 to 20), bent at radius 30 between
+    /// two limit faces on bodies of their own: the end face of a stop at x = -5 and one at x = L,
+    /// given the far one first (either order is the same bend).
+    /// The stretch between them bends to `len * 8 * 1.2 * (1 + 0.6 / 30)` (the mean radius over
+    /// the neutral one), the rest keeps its flat volume, and the far end runs on straight from
+    /// the limit, tangent to the bend. Moving the stop with L moves the limit; a bend given no
+    /// limits saves none.
+    #[test]
+    fn body_bend_stops_at_limit_faces_on_other_bodies() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        let r = 30.0;
+        let vol = |bent: f64| bent * 8.0 * 1.2 * (1.0 + 0.6 / r) + (30.0 - bent) * 8.0 * 1.2;
+        run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, -1.2, -4], "length": 30, "width": 1.2, "height": 8, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [-6, 2, -4], "length": 1, "width": 1, "height": 1, "body_name": "StopA"}));
+        run(&mut s, "solid.box", json!({"corner": ["L", 2, -4], "length": 1, "width": 1, "height": 1, "body_name": "StopB"}));
+        run(
+            &mut s,
+            "body.bend",
+            json!({"bodies": ["Plate"], "axis": {"origin": [0, r, 0], "dir": [0, 0, 1]}, "neutral": "XZ",
+                "first_limit": {"face": [10, 2.5, -3.5]}, "second_limit": {"face": [-5, 2.5, -3.5]}, "tolerance": 0.001, "name": "Bend1"}),
+        );
+        let m = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap();
+        assert!((m.volume - vol(15.0)).abs() < 0.1, "volume {} vs {}", m.volume, vol(15.0));
+        // The far end's outer corner (depth -1.2), 10 past the limit at x = 10, along the bend's
+        // direction there: it reaches furthest in x.
+        let far = |e: f64| {
+            let (phi, u) = (e / r, 20.0 - e);
+            (r + 1.2) * phi.sin() + u * phi.cos()
+        };
+        assert!((m.bbox.max.x - far(10.0)).abs() < 0.01, "{:?} vs {}", m.bbox, far(10.0));
+        // The stops are left as they are.
+        let stop = solidcraft_kernel::measure(&s.model.state().body("StopB").unwrap().body).unwrap();
+        assert!((stop.volume - 1.0).abs() < 1e-9 && (stop.bbox.min.x - 10.0).abs() < 1e-9, "{:?}", stop.bbox);
+        let feature = run(&mut s, "timeline.inspect", json!({"feature": "Bend1"}));
+        assert_eq!(feature["definition"]["first_limit"]["type"], "face", "{feature}");
+        assert_eq!(feature["definition"]["second_limit"]["type"], "face", "{feature}");
+
+        run(&mut s, "parameters.change", json!({"name": "L", "expression": "13 mm"}));
+        let m = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap();
+        assert!((m.volume - vol(18.0)).abs() < 0.1, "volume {} vs {}", m.volume, vol(18.0));
+        assert!((m.bbox.max.x - far(13.0)).abs() < 0.01, "{:?} vs {}", m.bbox, far(13.0));
+
+        run(&mut s, "solid.box", json!({"corner": [-10, -1.2, 10], "length": 30, "width": 1.2, "height": 8, "body_name": "Open"}));
+        run(&mut s, "body.bend", json!({"bodies": ["Open"], "axis": {"origin": [0, r, 0], "dir": [0, 0, 1]}, "neutral": "XZ", "name": "Bend2"}));
+        let feature = run(&mut s, "timeline.inspect", json!({"feature": "Bend2"}));
+        let def = &feature["definition"];
+        assert!(def.get("first_limit").is_none() && def.get("second_limit").is_none(), "{feature}");
+    }
+
+    /// A limit may be a straight edge square to the part (the plane square to it through the
+    /// edge) or a vertex (the plane through it). One limit bends from it towards the line the bend
+    /// leaves in place and on past it: limited at x = 10 by a stop's edge, the plate bends from
+    /// x = -10 to 10; limited at x = -5 by a stop's vertex, from -5 to 20. Either field may
+    /// hold a single limit.
+    #[test]
+    fn body_bend_stops_at_an_edge_or_a_vertex() {
+        let r = 30.0;
+        let vol = |bent: f64| bent * 8.0 * 1.2 * (1.0 + 0.6 / r) + (30.0 - bent) * 8.0 * 1.2;
+        for (key, limit, bent) in [("first_limit", json!({"edge": [10, 2, -3.5]}), 20.0), ("second_limit", json!({"vertex": [-5, 2, -4]}), 25.0)] {
+            let mut s = Session::new(solidcraft_doc::Document::new("test"));
+            run(&mut s, "solid.box", json!({"corner": [-10, -1.2, -4], "length": 30, "width": 1.2, "height": 8, "body_name": "Plate"}));
+            run(&mut s, "solid.box", json!({"corner": [10, 2, -4], "length": 1, "width": 1, "height": 1, "body_name": "StopB"}));
+            run(&mut s, "solid.box", json!({"corner": [-6, 2, -4], "length": 1, "width": 1, "height": 1, "body_name": "StopA"}));
+            let mut bend = json!({"bodies": ["Plate"], "axis": {"origin": [0, r, 0], "dir": [0, 0, 1]}, "neutral": "XZ", "tolerance": 0.001});
+            bend[key] = limit.clone();
+            run(&mut s, "body.bend", bend);
+            let m = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap();
+            assert!((m.volume - vol(bent)).abs() < 0.1, "{limit}: volume {} vs {}", m.volume, vol(bent));
+        }
+    }
+
+    /// A limit must be square to the way the part runs round the bend: a face that is slanted
+    /// (the stop's top, square to z) or curved is refused, as are a single limit on the line the
+    /// bend leaves in place, two at one place, and a limit that is no reference.
+    #[test]
+    fn body_bend_refuses_bad_limits() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [-10, -1.2, -4], "length": 30, "width": 1.2, "height": 8, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 2, -4], "length": 1, "width": 1, "height": 1, "body_name": "Stop"}));
+        run(&mut s, "solid.cylinder", json!({"base": [5, 6, -4], "radius": 1, "height": 3, "body_name": "Pin"}));
+        let bend = |limits: Value| {
+            let mut p = json!({"bodies": ["Plate"], "axis": {"origin": [0, 30, 0], "dir": [0, 0, 1]}, "neutral": "XZ"});
+            for (k, v) in limits.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        for limits in [
+            json!({"first_limit": {"face": [10.5, 2.5, -3]}}),
+            json!({"second_limit": {"face": [6, 6, -2]}}),
+            json!({"first_limit": {"point": [0, 5, 0]}}),
+            json!({"first_limit": {"point": [4, 0, 0]}, "second_limit": {"point": [4, 3, 1]}}),
+            json!({"first_limit": 5}),
+        ] {
+            assert!(s.execute("body.bend", &bend(limits.clone())).is_err(), "accepted {limits}");
+            let m = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap();
+            assert!((m.volume - 288.0).abs() < 1e-6, "{limits}");
         }
     }
 
