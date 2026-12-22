@@ -336,3 +336,26 @@ fn a_deformation_failure_names_its_face_or_edge_by_a_point() {
     .unwrap_err();
     assert!(matches!(failed, Error::Refused { .. }), "{failed:?}");
 }
+
+/// A 20 x 20 x 40 bar twisted 40 degrees about an axis tilted against its sides, between planes
+/// that cut the sides at a slant: each side splits in three, whose trims' boxes in the side's
+/// parameters reach over the slanted cuts, and each piece takes the map of its own part of the
+/// twist. The volume is kept.
+#[test]
+fn a_bar_twists_about_a_tilted_axis_between_slanted_planes() {
+    let bar = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 40.0]).unwrap();
+    let (s, c) = 10_f64.to_radians().sin_cos();
+    let options = TwistOptions {
+        // on the axis through the bar's middle, 12 mm below it
+        origin: [0.0, 12.0 * s, 20.0 - 12.0 * c],
+        axis: [0.0, -s, c],
+        length: 24.0,
+        angle: 40_f64.to_radians(),
+        profile: Law::even(),
+        tolerance: TOL,
+    };
+    let (r, rec) = twisted(&bar, &options);
+    valid("tilted bar", &r);
+    assert_eq!(rec.faces.len(), 14);
+    assert!(rel(r.volume(1e-8).unwrap(), 16000.0) < 1e-5);
+}

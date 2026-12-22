@@ -524,6 +524,7 @@ fn deform_brep_with(
     // A map smooth only piece by piece: each face and edge is mapped by the piece that
     // agrees with the map on it ([`SpaceMap::pieces`]).
     let pieces = map.pieces();
+    let framed = if pieces.is_empty() { None } else { framed_copy(k, &out, map)? };
 
     // 2. Precompute and certify refitted face surfaces.
     //    Prototype (lattice-deform): exact and ruled images first, then the refits, which
@@ -566,7 +567,14 @@ fn deform_brep_with(
             // a twist's end plane, where no piece agrees with it). Every box is met with the
             // face's tight box (proved over the trimmed face).
             let clip = face_clip_box(k, &out, f)?;
-            surface_piece(k, map, &surface, &trims, PIECE_SHARE * fit_tol, clip)?
+            let within = match &framed {
+                Some((b, ids)) => match ids.get_at(Some(EntityRef::Face(f)))? {
+                    Some(EntityRef::Face(g)) => face_clip_box(k, b, g)?,
+                    _ => None,
+                },
+                None => None,
+            };
+            surface_piece(k, map, &surface, &trims, PIECE_SHARE * fit_tol, clip, within)?
         };
         let surface = out
             .face(f)?
@@ -1142,6 +1150,28 @@ fn check_boundary_edge_fixed(
     Ok(())
 }
 
+/// `b` in the frame `map`'s pieces are parted in ([`SpaceMap::piece_frame`]), with where each of
+/// its entities went. There the planes its pieces meet at are square to an axis, so a face's
+/// tight box ends where the face does; in the body's own frame the box of a face that ends at a
+/// slant reaches past the plane, where no piece agrees with the map. `None` for a map without
+/// such a frame, or whose axis is the body's x, y or z, where the boxes are as tight already.
+fn framed_copy(
+    k: &mut Kernel,
+    b: &Brep,
+    map: &dyn SpaceMap,
+) -> Result<Option<(Brep, crate::topology::proto_topology::p1::CopyBrepMap<EntityRef>)>> {
+    let Some(frame) = map.piece_frame() else {
+        return Ok(None);
+    };
+    let z = frame.z_axis();
+    if [z.x, z.y, z.z].iter().any(|c| c.abs() >= 1.0 - 1e-15) {
+        return Ok(None);
+    }
+    let (mut copy, ids) = brep_copy_mapped(k, b)?;
+    crate::topology::brep::p5::transform(k, &mut copy, &frame.invert(), None, false)?;
+    Ok(Some((copy, ids)))
+}
+
 /// Prototype (lattice-deform): the tight box of face `f` (proved over the trimmed face),
 /// grown by 1e-9 and a few ulps; `None` where it cannot be had.
 fn face_clip_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Box3>> {
@@ -1208,7 +1238,8 @@ fn widen_plane_over_image(
 /// holds it) is least and at most `budget`, with that gap; `None` where none is. The gap is
 /// bounded cell by cell, splitting a cell whose bound is over `budget` (its box is the
 /// mean-value form about its middle, within the plain enclosure); a piece whose gap at a cell's
-/// middle alone is over `budget` is given up at once.
+/// middle alone is over `budget` is given up at once. `clip` and `within` hold the face, in the
+/// body's frame and in the map's ([`SpaceMap::piece_frame`]).
 fn surface_piece(
     k: &Kernel,
     map: &dyn SpaceMap,
@@ -1216,8 +1247,13 @@ fn surface_piece(
     trims: &Extent2d,
     budget: f64,
     clip: Option<Box3>,
+    within: Option<Box3>,
 ) -> Result<Option<(usize, f64)>> {
     let count = map.pieces().len();
+    let piece_gap = |i: usize, b: Box3| match within {
+        Some(w) => map.piece_gap_within(i, b, w),
+        None => map.piece_gap(i, b),
+    };
     // First the hull of the control points of the surface's part over the trims: tight for a
     // face whose edge lies on a plane a piece ends at.
     if let Some(hull) = surface_hull_box(k, surface, trims)? {
@@ -1229,7 +1265,7 @@ fn surface_piece(
                     }
                     None => hull,
                 };
-                map.piece_gap(i, h).map(|g| (i, g))
+                piece_gap(i, h).map(|g| (i, g))
             })
             .filter(|&(_, g)| g <= budget)
             .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -1276,7 +1312,7 @@ fn surface_piece(
             };
             // (a middle off the face decides nothing: the cell is bounded below)
             if let Some(m) = grown(v3_to_box(mid.p)) {
-                match map.piece_gap(i, m) {
+                match piece_gap(i, m) {
                     Some(g) if g <= budget => {}
                     _ => continue 'piece,
                 }
@@ -1295,7 +1331,7 @@ fn surface_piece(
             let Some(cell_box) = grown(v3_to_box(v3_meet(mvf, cell.p))) else {
                 continue; // no point of the face in this cell
             };
-            let gap = map.piece_gap(i, cell_box);
+            let gap = piece_gap(i, cell_box);
             match gap {
                 Some(g) if g <= budget => worst = worst.max(g),
                 Some(_) => {

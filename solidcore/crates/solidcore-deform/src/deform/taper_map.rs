@@ -32,6 +32,7 @@ use crate::deform::{
     PARALLEL_TO_ROUNDING,
 };
 use crate::error::{Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
@@ -728,10 +729,33 @@ impl SpaceMap for TaperMap {
     /// by at most `|K - 1| max|f′| Δu` (the mean value theorem, `f′` over the stretch `Δu` of `u`
     /// past it), as for a twist ([`crate::deform::TwistMap`]).
     fn piece_gap(&self, piece: usize, p_box: Box3) -> Option<f64> {
+        self.local_piece_gap(piece, self.local_box(p_box)?)
+    }
+
+    fn piece_frame(&self) -> Option<Axis2Placement> {
+        let [o, x, y] = [self.origin, self.col(0), self.col(1)].map(|[a, b, c]| crate::math::Vec3::new(a, b, c));
+        Some(Axis2Placement::new(o, x, y))
+    }
+
+    fn piece_gap_within(&self, piece: usize, p_box: Box3, within: Box3) -> Option<f64> {
+        let mut x = self.local_box(p_box)?;
+        for (x, (lo, hi)) in x.iter_mut().zip(within) {
+            let (lo, hi) = (x.lo.max(lo), x.hi.min(hi));
+            if lo > hi {
+                return Some(0.0);
+            }
+            *x = Ivl::new(lo, hi);
+        }
+        self.local_piece_gap(piece, x)
+    }
+}
+
+impl TaperMap {
+    /// [`TaperMap::piece_gap`] over a box of the frame's coordinates.
+    fn local_piece_gap(&self, piece: usize, x: [Ivl; 3]) -> Option<f64> {
         if self.piece != Piece::Whole {
             return None;
         }
-        let x = self.local_box(p_box)?;
         let reach = (Ivl::from(x[0].mag()) * Ivl::from(x[0].mag())
             + Ivl::from(x[1].mag()) * Ivl::from(x[1].mag()))
         .sqrt();
@@ -758,9 +782,7 @@ impl SpaceMap for TaperMap {
         let gap = (change * reach).hi;
         gap.is_finite().then_some(gap)
     }
-}
 
-impl TaperMap {
     /// The exact image of `surface` over `domain` (see [`TaperMap::exact_surface`]).
     fn exact_image(
         &self,

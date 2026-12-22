@@ -244,4 +244,18 @@ pub trait SpaceMap {
         let _ = (piece, p_box);
         None
     }
+
+    /// The frame the pieces are parted in, for a map whose pieces meet at planes square to its
+    /// axis (a twist, a taper): its `z` axis is the map's axis. `None` (the default) for a map
+    /// without one.
+    fn piece_frame(&self) -> Option<crate::geom::axis2_placement::Axis2Placement> {
+        None
+    }
+
+    /// As [`SpaceMap::piece_gap`], over the points of `p_box` whose coordinates in
+    /// [`SpaceMap::piece_frame`] lie in `within` alone (0 where there are none).
+    fn piece_gap_within(&self, piece: usize, p_box: Box3, within: Box3) -> Option<f64> {
+        let _ = within;
+        self.piece_gap(piece, p_box)
+    }
 }

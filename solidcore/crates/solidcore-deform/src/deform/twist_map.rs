@@ -747,10 +747,44 @@ impl SpaceMap for TwistMap {
     /// end, where the twist holds them; after the end the twist has not yet reached `f(1)` over
     /// `u` from `max(z, 0) / L` to 1.
     fn piece_gap(&self, piece: usize, p_box: Box3) -> Option<f64> {
+        self.local_piece_gap(piece, self.local_box(p_box)?)
+    }
+
+    fn piece_frame(&self) -> Option<Axis2Placement> {
+        let [o, x, y] = [self.origin, self.col(0), self.col(1)].map(|[a, b, c]| Vec3::new(a, b, c));
+        Some(Axis2Placement::new(o, x, y))
+    }
+
+    fn piece_gap_within(&self, piece: usize, p_box: Box3, within: Box3) -> Option<f64> {
+        let mut x = self.local_box(p_box)?;
+        for (x, (lo, hi)) in x.iter_mut().zip(within) {
+            let (lo, hi) = (x.lo.max(lo), x.hi.min(hi));
+            if lo > hi {
+                return Some(0.0);
+            }
+            *x = Ivl::new(lo, hi);
+        }
+        self.local_piece_gap(piece, x)
+    }
+}
+
+/// `max(a, b)` for intervals of non-negative bounds, upward.
+trait MaxWith {
+    fn max_with(self, other: Self) -> Self;
+}
+
+impl MaxWith for Ivl {
+    fn max_with(self, other: Self) -> Self {
+        Ivl::new(self.lo.max(other.lo), self.hi.max(other.hi))
+    }
+}
+
+impl TwistMap {
+    /// [`TwistMap::piece_gap`] over a box of the frame's coordinates.
+    fn local_piece_gap(&self, piece: usize, x: [Ivl; 3]) -> Option<f64> {
         if self.piece != Piece::Whole {
             return None;
         }
-        let x = self.local_box(p_box)?;
         let reach = (Ivl::from(x[0].mag()) * Ivl::from(x[0].mag())
             + Ivl::from(x[1].mag()) * Ivl::from(x[1].mag()))
         .sqrt();
@@ -774,20 +808,7 @@ impl SpaceMap for TwistMap {
         let gap = (angle * reach).hi;
         gap.is_finite().then_some(gap)
     }
-}
 
-/// `max(a, b)` for intervals of non-negative bounds, upward.
-trait MaxWith {
-    fn max_with(self, other: Self) -> Self;
-}
-
-impl MaxWith for Ivl {
-    fn max_with(self, other: Self) -> Self {
-        Ivl::new(self.lo.max(other.lo), self.hi.max(other.hi))
-    }
-}
-
-impl TwistMap {
     /// The exact image of `surface` over `domain` (see [`TwistMap::exact_surface`]).
     fn exact_image(
         &self,

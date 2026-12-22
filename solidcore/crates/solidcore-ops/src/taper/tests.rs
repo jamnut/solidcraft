@@ -137,3 +137,26 @@ fn refuses_bad_options() {
         assert!(taper_body(&rec, &options, Contract::Proved).is_err());
     }
 }
+
+/// A round bar, radius 5 and 40 long, tapered to half about an axis tilted 20 degrees to its
+/// own, between planes 24 apart that cut its round side at a slant: each part of the side takes
+/// the map of its own part of the taper. A slice square to the axis has the area `A = 25 π /
+/// cos 20°` where the taper runs, so the volume is `25 π (20 - 12 / cos 20°) (1 + 1/4)` past the
+/// two ends and `24 A (1 + 1/2 + 1/4) / 3` between them.
+#[test]
+fn a_round_bar_tapers_about_a_tilted_axis() {
+    let bar = make_cylinder([0.0, 0.0, -20.0], 5.0, 40.0).unwrap();
+    let (s, c) = 20_f64.to_radians().sin_cos();
+    let options = TaperOptions {
+        origin: [-12.0 * s, 0.0, -12.0 * c],
+        axis: [s, 0.0, c],
+        length: 24.0,
+        ..half_over_10()
+    };
+    let (r, _) = tapered(&bar, &options);
+    valid("tilted round bar", &r);
+    let area = 25.0 * std::f64::consts::PI;
+    let want = area * (20.0 - 12.0 / c) * 1.25 + 24.0 * area / c * 1.75 / 3.0;
+    let got = r.volume(1e-8).unwrap();
+    assert!(rel(got, want) < 1e-4, "volume {got} want {want}");
+}
