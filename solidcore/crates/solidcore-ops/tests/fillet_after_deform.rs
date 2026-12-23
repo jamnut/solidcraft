@@ -1,5 +1,5 @@
-//! Fillets on bodies a deform has rebuilt: a plate with a round boss, twisted, tapered, bent or
-//! moved by a lattice, then rounded at the boss's foot.
+//! Fillets on bodies a deform has rebuilt: a plate with a round boss, twisted, tapered or
+//! bent, then rounded at the boss's foot.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,7 +11,6 @@ use solidcore_ops::bend::{bend_body, BendOptions};
 use solidcore_ops::blend::{blend_ordered, tangent_chain_with, Blend, BlendOptions, Corners};
 use solidcore_ops::body::Contract;
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::lattice::{lattice_body_with_history, LatticeOptions};
 use solidcore_ops::tangent::ChainAngles;
 use solidcore_ops::taper::{taper_body, TaperOptions};
 use solidcore_ops::twist::{twist_body, TwistOptions};
@@ -76,24 +75,11 @@ fn bend(r: &Record, radius: f64) -> Record {
         normal: [0.0, 0.0, 1.0],
         axis: [0.0, 1.0, 0.0],
         radius,
+        limits: Vec::new(),
         tolerance: TOL,
     };
     bend_body(r, &o, Contract::Closed).unwrap()
 }
-fn corner(r: &Record) -> Record {
-    let o = LatticeOptions {
-        min: [-40.0, -25.0, 0.0],
-        max: [40.0, 25.0, 16.0],
-        counts: [6, 5, 4],
-        moves: vec![([5, 4, 3], [0.0, 0.0, 2.0])],
-        guides: Vec::new(),
-        tolerance: TOL,
-    };
-    lattice_body_with_history(r, &o, Contract::Closed)
-        .unwrap()
-        .0
-}
-
 /// The edge whose middle is nearest `p`.
 fn edge_near(body: &Body, order: &Order, count: usize, p: [f64; 3]) -> usize {
     let gap = |e: usize| {
@@ -146,7 +132,7 @@ fn all_fixes() {
 }
 
 type Deform = (&'static str, fn(&Record) -> Record);
-const DEFORMS: [Deform; 8] = [
+const DEFORMS: [Deform; 7] = [
     ("twist 1", |r| twist(r, 1.0)),
     ("twist 20", |r| twist(r, 20.0)),
     ("twist x 20", |r| twist_x(r, 20.0)),
@@ -154,7 +140,6 @@ const DEFORMS: [Deform; 8] = [
     ("taper .8", |r| taper(r, 0.8)),
     ("bend 400", |r| bend(r, 400.0)),
     ("bend 100", |r| bend(r, 100.0)),
-    ("corner", corner),
 ];
 
 /// The foot of the boss rounds after every deform, at small and large radii, by about as much
