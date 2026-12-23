@@ -950,10 +950,42 @@ impl SpaceMap for BendMap {
     /// angles differ there: the paths along the part differ in direction by at most `dphi`
     /// all the way, and so do the depth directions.
     fn piece_gap(&self, piece: usize, p_box: Box3) -> Option<f64> {
+        self.local_piece_gap(piece, self.local_box(p_box)?)
+    }
+
+    /// The pieces meet at planes square to `t`: the frame's `z` axis is `t`, its `x` and `y`
+    /// are `n` and `a`, so a face's tight box there ends where the face does at a limit.
+    fn piece_frame(&self) -> Option<Axis2Placement> {
+        let [o, n, a] = [self.origin, self.col(1), self.col(2)].map(|[x, y, z]| Vec3::new(x, y, z));
+        Some(Axis2Placement::new(o, n, a))
+    }
+
+    fn piece_gap_within(&self, piece: usize, p_box: Box3, within: Box3) -> Option<f64> {
+        let mut x = self.local_box(p_box)?;
+        // `within` is `(d, w, z)`, with `z` along `n x a`: `s`, or `-s` in a left-handed frame.
+        let [d, w, z] = within;
+        let along = if dot(cross(self.col(1), self.col(2)), self.col(0)) < 0.0 {
+            (-z.1, -z.0)
+        } else {
+            z
+        };
+        for (x, (lo, hi)) in x.iter_mut().zip([along, d, w]) {
+            let (lo, hi) = (x.lo.max(lo), x.hi.min(hi));
+            if lo > hi {
+                return Some(0.0);
+            }
+            *x = Ivl::new(lo, hi);
+        }
+        self.local_piece_gap(piece, x)
+    }
+}
+
+impl BendMap {
+    /// [`BendMap::piece_gap`] over a box of the local coordinates `(s, d, w)`.
+    fn local_piece_gap(&self, piece: usize, x: [Ivl; 3]) -> Option<f64> {
         if self.piece != Piece::Whole {
             return None;
         }
-        let x = self.local_box(p_box)?;
         let (s, depth) = (x[0], Ivl::from(x[1].mag()));
         let (lo, hi) = self.slab();
         let r = Ivl::from(self.radius);

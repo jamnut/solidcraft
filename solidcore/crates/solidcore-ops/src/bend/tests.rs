@@ -130,3 +130,41 @@ fn a_slanted_limit_is_refused() {
     }];
     assert!(bend_body(&rec, &options(slanted), Contract::Proved).is_err());
 }
+
+/// The plate of [`a_plate_bends_between_two_limits_and_runs_on_straight`] bent about an axis
+/// tilted 10 degrees within the neutral plane, so the limits' planes cut its two wide sides at a
+/// slant: those sides' boxes in the body's frame reach over the cuts, and each piece must still
+/// take the map of its own part of the bend. Between the planes each line along x still holds
+/// 15 mm of the plate, so the volume is the untilted one.
+#[test]
+fn a_plate_bends_about_a_tilted_axis_between_slanted_limits() {
+    let plate = make_box([-10.0, -1.2, -4.0], [30.0, 1.2, 8.0]).unwrap();
+    let (s, c) = 10_f64.to_radians().sin_cos();
+    let mut o = BendOptions::round_axis(
+        [0.0, R, 0.0],
+        [s, 0.0, c],
+        Neutral::Plane {
+            origin: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+        },
+        TOL,
+    )
+    .unwrap();
+    o.limits = vec![
+        Limit::Point {
+            at: [-5.0, 0.0, 0.0],
+        },
+        Limit::Point {
+            at: [10.0, 0.0, 0.0],
+        },
+    ];
+    let (r, rec) = bent(&plate, &o);
+    valid("tilted limited bend", &r);
+    assert_eq!(rec.faces.len(), 14);
+    let want = 15.0 * 8.0 * 1.2 * (1.0 + 0.6 / R) + 15.0 * 8.0 * 1.2;
+    assert!(
+        rel(r.volume(1e-8).unwrap(), want) < 1e-5,
+        "{} vs {want}",
+        r.volume(1e-8).unwrap()
+    );
+}
