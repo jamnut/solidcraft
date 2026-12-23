@@ -524,7 +524,11 @@ fn deform_brep_with(
     // A map smooth only piece by piece: each face and edge is mapped by the piece that
     // agrees with the map on it ([`SpaceMap::pieces`]).
     let pieces = map.pieces();
-    let framed = if pieces.is_empty() { None } else { framed_copy(k, &out, map)? };
+    let framed = if pieces.is_empty() {
+        None
+    } else {
+        framed_copy(k, &out, map)?
+    };
 
     // 2. Precompute and certify refitted face surfaces.
     //    Prototype (lattice-deform): exact and ruled images first, then the refits, which
@@ -574,7 +578,15 @@ fn deform_brep_with(
                 },
                 None => None,
             };
-            surface_piece(k, map, &surface, &trims, PIECE_SHARE * fit_tol, clip, within)?
+            surface_piece(
+                k,
+                map,
+                &surface,
+                &trims,
+                PIECE_SHARE * fit_tol,
+                clip,
+                within,
+            )?
         };
         let surface = out
             .face(f)?
@@ -1159,7 +1171,12 @@ fn framed_copy(
     k: &mut Kernel,
     b: &Brep,
     map: &dyn SpaceMap,
-) -> Result<Option<(Brep, crate::topology::proto_topology::p1::CopyBrepMap<EntityRef>)>> {
+) -> Result<
+    Option<(
+        Brep,
+        crate::topology::proto_topology::p1::CopyBrepMap<EntityRef>,
+    )>,
+> {
     let Some(frame) = map.piece_frame() else {
         return Ok(None);
     };

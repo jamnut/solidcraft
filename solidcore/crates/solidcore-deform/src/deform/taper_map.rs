@@ -733,7 +733,8 @@ impl SpaceMap for TaperMap {
     }
 
     fn piece_frame(&self) -> Option<Axis2Placement> {
-        let [o, x, y] = [self.origin, self.col(0), self.col(1)].map(|[a, b, c]| crate::math::Vec3::new(a, b, c));
+        let [o, x, y] = [self.origin, self.col(0), self.col(1)]
+            .map(|[a, b, c]| crate::math::Vec3::new(a, b, c));
         Some(Axis2Placement::new(o, x, y))
     }
 
