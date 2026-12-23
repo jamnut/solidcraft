@@ -65,7 +65,7 @@ pub type Third3 = [[[[(f64, f64); 3]; 3]; 3]; 3];
 pub type ThirdJetEnclosure = (Jacobian3, Hessian3, Third3);
 
 /// A deterministic 3D space deformation `Φ: R³ -> R³`.
-pub trait SpaceMap {
+pub trait SpaceMap: Sync {
     /// Map a 3D point `p` to its deformed position.
     ///
     /// # Errors

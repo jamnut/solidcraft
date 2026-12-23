@@ -2914,19 +2914,7 @@ fn certify_surface_fit(
             );
         }
     }
-    let mut d_max_depth_fail = 0usize;
-    let mut d_best_failing = f64::INFINITY;
-    let mut d_worst_mid_err = 0.0_f64;
-    let mut d_worst_first = 0.0_f64;
-    let mut d_worst_second = 0.0_f64;
-    let mut d_split_depth = [0usize; 12];
-    let mut d_split_v = [0usize; 10];
-    let mut d_split_u = [0usize; 8];
-    let mut d_split_why = [0usize; 3]; // [first finite & second inf, both finite, first inf]
-    let mut d_sample: Vec<String> = Vec::new();
-    let (d_u0, d_u1) = (us[0], us[us.len() - 1]);
-    let (d_v0, d_v1) = (vs[0], vs[vs.len() - 1]);
-    let mut work: Vec<(f64, f64, f64, f64, usize)> = Vec::new();
+    let mut work: Vec<CertCell> = Vec::new();
     for pu in us.windows(2) {
         let &[ua, ub] = pu else { continue };
         for pv in vs.windows(2) {
@@ -2934,41 +2922,183 @@ fn certify_surface_fit(
             work.push((ua, ub, va, vb, 0));
         }
     }
-
-    let mut worst = 0.0_f64;
-    let mut inspected: usize = 0;
-    let mut any_uncertified = false;
-    let mut fails: Vec<[f64; 4]> = Vec::new();
     // jamnut: a finer fit starts from more cells, so its budget grows with them: under a fixed
     // cap, refining a fit that is already within `tol` only exhausts the cap sooner.
     let cap = max_cells().max(work.len().saturating_mul(CERT_CELLS_PER_START_CELL));
+    let mut done = CertRun::default();
+    let mut cap_hit = false;
+    // Cells are proved in groups beside each other. What a group finds out about the fit (the
+    // depth cells pass at, which bounds work) reaches the others between rounds, so the first
+    // group goes alone. Groups and rounds are the same whatever the threads, and so is the
+    // answer: worked out one after another where the kernel shares nothing out.
+    let mut groups = 1;
+    while !work.is_empty() && done.fails.len() < MAX_FAIL_CELLS {
+        let mut round = Vec::with_capacity(groups);
+        while round.len() < groups && !work.is_empty() {
+            // From the top of the stack, as one loop over it would take them.
+            round.push(work.split_off(work.len().saturating_sub(CERT_GROUP)));
+        }
+        let one = |k: &Kernel, i: usize| {
+            prove_cells(
+                k,
+                &orig_prep,
+                &fit_prep,
+                map,
+                tol,
+                round[i].clone(),
+                done.hints,
+            )
+        };
+        let shared = if round.len() > 1 {
+            solidcore_kernel::work_out_beside(k, round.len(), one)
+        } else {
+            None
+        };
+        let ran: Vec<Result<Option<CertRun>>> = match shared {
+            Some(made) => made.into_iter().map(|m| m.take(k)).collect(),
+            None => {
+                // The first that ends the proof ends the round, as below.
+                let mut ran = Vec::with_capacity(round.len());
+                for i in 0..round.len() {
+                    let r = one(k, i);
+                    let ends = !matches!(r, Ok(Some(_)));
+                    ran.push(r);
+                    if ends {
+                        break;
+                    }
+                }
+                ran
+            }
+        };
+        let mut left = Vec::new();
+        for run in ran {
+            let Some(mut run) = run? else {
+                return Ok(CertOutcome::Uncertifiable);
+            };
+            left.push(std::mem::take(&mut run.left));
+            done.add(run);
+        }
+        // What a group left unproved goes back on the stack, the first group's on top.
+        work.extend(left.into_iter().rev().flatten());
+        if done.inspected > cap {
+            cap_hit = true;
+            break;
+        }
+        groups = CERT_GROUPS_A_ROUND;
+    }
+    done.fails.truncate(MAX_FAIL_CELLS);
 
-    // The shallowest depth any cell has passed at so far. Neighbouring cells of one fit need
-    // about the same depth, so a cell shallower than that is quartered without trying it:
-    // each of its quarters is still proved, and the tries that would fail are skipped.
-    let mut passed_from: Option<usize> = None;
-    // Once the third-order bound has passed a cell of this fit, the first-order one (which
-    // passes only where the fit's curvature is next to nothing) is no longer tried first.
-    let mut third_passes = false;
-    // lattice-deform: a map without third derivatives says so on its first cell; the third-order
-    // try, which evaluates both surfaces' third jets before asking the map, is not repeated.
-    let mut no_third = false;
+    if diag() {
+        eprintln!(
+            "[diag]   cells inspected {} (cap {cap}), cap hit {cap_hit}, splits {}, max-depth fails {}, worst mid err {:.3e}",
+            done.inspected, done.splits, done.too_deep, done.worst_mid
+        );
+    }
+    if cap_hit {
+        return Ok(CertOutcome::NeedsRefine {
+            refine_u: true,
+            refine_v: true,
+        });
+    }
+    if !done.fails.is_empty() {
+        return Ok(CertOutcome::FailedCells(done.fails));
+    }
+    Ok(CertOutcome::Certified(round_up(done.worst + extra)))
+}
 
-    while let Some((ua, ub, va, vb, depth)) = work.pop() {
+/// A cell to prove: `ua, ub, va, vb` and how often its start cell was quartered.
+type CertCell = (f64, f64, f64, f64, usize);
+
+/// Cells a group of [`certify_surface_fit`] takes, groups a round hands out, and the most cells
+/// a group inspects before it gives the rest back.
+const CERT_GROUP: usize = 64;
+/// See [`CERT_GROUP`].
+const CERT_GROUPS_A_ROUND: usize = 64;
+/// See [`CERT_GROUP`].
+const CERT_GROUP_BUDGET: usize = 4096;
+
+/// What the cells proved so far tell about those still to prove. They only choose which bounds
+/// are tried: every cell is proved all the same.
+#[derive(Clone, Copy, Default)]
+struct CertHints {
+    /// The shallowest depth any cell has passed at so far. Neighbouring cells of one fit need
+    /// about the same depth, so a cell shallower than that is quartered without trying it:
+    /// each of its quarters is still proved, and the tries that would fail are skipped.
+    passed_from: Option<usize>,
+    /// Once the third-order bound has passed a cell of this fit, the first-order one (which
+    /// passes only where the fit's curvature is next to nothing) is no longer tried first.
+    third_passes: bool,
+    /// lattice-deform: a map without third derivatives says so on its first cell; the third-order
+    /// try, which evaluates both surfaces' third jets before asking the map, is not repeated.
+    no_third: bool,
+}
+
+/// What proving some cells came to.
+#[derive(Default)]
+struct CertRun {
+    worst: f64,
+    inspected: usize,
+    fails: Vec<[f64; 4]>,
+    left: Vec<CertCell>,
+    hints: CertHints,
+    // For the diagnosis only.
+    worst_mid: f64,
+    splits: usize,
+    too_deep: usize,
+}
+
+impl CertRun {
+    fn add(&mut self, run: CertRun) {
+        self.worst = self.worst.max(run.worst);
+        self.inspected += run.inspected;
+        self.fails.extend(run.fails);
+        self.hints.passed_from = match (self.hints.passed_from, run.hints.passed_from) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.hints.third_passes |= run.hints.third_passes;
+        self.hints.no_third |= run.hints.no_third;
+        self.worst_mid = self.worst_mid.max(run.worst_mid);
+        self.splits += run.splits;
+        self.too_deep += run.too_deep;
+    }
+}
+
+/// Proves the cells of `work` and their quarters for [`certify_surface_fit`], the last first.
+/// `None` where nothing can be proved about the fit at all.
+fn prove_cells(
+    k: &Kernel,
+    orig_prep: &PreparedSurface<'_>,
+    fit_prep: &PreparedSurface<'_>,
+    map: &dyn SpaceMap,
+    tol: f64,
+    mut work: Vec<CertCell>,
+    hints: CertHints,
+) -> Result<Option<CertRun>> {
+    let mut run = CertRun {
+        hints,
+        ..CertRun::default()
+    };
+    let CertHints {
+        mut passed_from,
+        mut third_passes,
+        mut no_third,
+    } = hints;
+
+    while run.inspected < CERT_GROUP_BUDGET {
+        let Some((ua, ub, va, vb, depth)) = work.pop() else {
+            break;
+        };
         k.check_cancelled(OP)?;
         let um = 0.5 * (ua + ub);
         let vm = 0.5 * (va + vb);
-        inspected += 1;
-        if inspected > cap {
-            any_uncertified = true;
-            break;
-        }
+        run.inspected += 1;
 
         let Some(orig_mid) = orig_prep.jet_ivl(Ivl::from(um), Ivl::from(vm), 0)? else {
-            return Ok(CertOutcome::Uncertifiable);
+            return Ok(None);
         };
         let Some(fit_mid) = fit_prep.jet_ivl(Ivl::from(um), Ivl::from(vm), 0)? else {
-            return Ok(CertOutcome::Uncertifiable);
+            return Ok(None);
         };
         let p_mid_box = [
             (orig_mid.p.x.lo, orig_mid.p.x.hi),
@@ -2980,11 +3110,11 @@ fn certify_surface_fit(
                 push_quarters(&mut work, ua, ub, va, vb, um, vm, depth);
                 continue;
             }
-            return Ok(CertOutcome::Uncertifiable);
+            return Ok(None);
         };
         let err_mid = v3_sub(fit_mid.p, box_to_v3(phi_mid_box));
         if diag() {
-            d_worst_mid_err = d_worst_mid_err.max(v3_norm_upper(err_mid));
+            run.worst_mid = run.worst_mid.max(v3_norm_upper(err_mid));
         }
         // If even the midpoint error is already proved above `tol`, the fit is wrong there:
         // the cell is collected for refinement (lattice-deform: per span, not the whole grid).
@@ -2995,8 +3125,8 @@ fn certify_surface_fit(
                     v3_norm_lower(err_mid)
                 );
             }
-            fails.push([ua, ub, va, vb]);
-            if fails.len() >= MAX_FAIL_CELLS {
+            run.fails.push([ua, ub, va, vb]);
+            if run.fails.len() >= MAX_FAIL_CELLS {
                 break;
             }
             continue;
@@ -3051,8 +3181,8 @@ fn certify_surface_fit(
         let second_order_of = || {
             surface_cell_taylor_bound(
                 k,
-                &orig_prep,
-                &fit_prep,
+                orig_prep,
+                fit_prep,
                 map,
                 (um, vm),
                 (u_ivl, v_ivl),
@@ -3064,7 +3194,7 @@ fn certify_surface_fit(
             f64::INFINITY
         } else {
             let Some(b) = first_order_of()? else {
-                return Ok(CertOutcome::Uncertifiable);
+                return Ok(None);
             };
             b
         };
@@ -3080,8 +3210,8 @@ fn certify_surface_fit(
         } else {
             let t = surface_cell_taylor3_bound(
                 k,
-                &orig_prep,
-                &fit_prep,
+                orig_prep,
+                fit_prep,
                 map,
                 (um, vm),
                 (u_ivl, v_ivl),
@@ -3106,7 +3236,7 @@ fn certify_surface_fit(
         let mut first_order = first_order;
         if third_passes && first_order.is_infinite() && higher > tol {
             let Some(b) = first_order_of()? else {
-                return Ok(CertOutcome::Uncertifiable);
+                return Ok(None);
             };
             first_order = b;
             if first_order > tol {
@@ -3116,72 +3246,34 @@ fn certify_surface_fit(
         let bound = first_order.min(higher);
 
         if bound <= tol {
-            worst = worst.max(bound);
+            run.worst = run.worst.max(bound);
             passed_from = Some(passed_from.map_or(depth, |d| d.min(depth)));
             continue;
         }
         if depth >= MAX_CERT_DEPTH {
             if diag() {
-                d_max_depth_fail += 1;
-                d_best_failing = d_best_failing.min(bound);
-                d_worst_first = d_worst_first.max(first_order);
-                d_worst_second = d_worst_second.max(higher);
+                run.too_deep += 1;
                 eprintln!(
                     "[diag]   LOOSE BOUND at max depth: cell u[{ua:.6},{ub:.6}] v[{va:.6},{vb:.6}] mid err <= {:.3e}, 1st-order {first_order:.3e}, higher-order {higher:.3e}",
                     v3_norm_upper(err_mid)
                 );
             }
-            fails.push([ua, ub, va, vb]);
-            if fails.len() >= MAX_FAIL_CELLS {
+            run.fails.push([ua, ub, va, vb]);
+            if run.fails.len() >= MAX_FAIL_CELLS {
                 break;
             }
             continue;
         }
-        if diag() {
-            d_split_depth[depth.min(11)] += 1;
-            d_split_v[(((vm - d_v0) / (d_v1 - d_v0) * 10.0) as usize).min(9)] += 1;
-            d_split_u[(((um - d_u0) / (d_u1 - d_u0) * 8.0) as usize).min(7)] += 1;
-            let w = if first_order.is_infinite() {
-                2
-            } else if higher.is_finite() {
-                1
-            } else {
-                0
-            };
-            d_split_why[w] += 1;
-            if d_sample.len() < 4
-                && (vm - d_v0) / (d_v1 - d_v0) > 0.45
-                && (vm - d_v0) / (d_v1 - d_v0) < 0.6
-            {
-                d_sample.push(format!(
-                    "d{depth} u[{ua:.5},{ub:.5}] v[{va:.5},{vb:.5}] mid {:.2e} 1st {first_order:.2e} higher {higher:.2e}",
-                    v3_norm_upper(err_mid)
-                ));
-            }
-        }
+        run.splits += 1;
         push_quarters(&mut work, ua, ub, va, vb, um, vm, depth);
     }
-
-    if diag() {
-        eprintln!("[diag]   splits by depth {d_split_depth:?}");
-        eprintln!("[diag]   splits by v decile {d_split_v:?}  by u octant {d_split_u:?}  why [higher-inf, both, 1st-inf] {d_split_why:?}");
-        for l in &d_sample {
-            eprintln!("[diag]   deep split: {l}");
-        }
-        eprintln!(
-            "[diag]   cells inspected {inspected} (cap {cap}), cap hit {any_uncertified}, worst mid err {d_worst_mid_err:.3e}, max-depth fails {d_max_depth_fail} best {d_best_failing:.3e} 1st {d_worst_first:.3e} higher {d_worst_second:.3e}"
-        );
-    }
-    if any_uncertified {
-        return Ok(CertOutcome::NeedsRefine {
-            refine_u: true,
-            refine_v: true,
-        });
-    }
-    if !fails.is_empty() {
-        return Ok(CertOutcome::FailedCells(fails));
-    }
-    Ok(CertOutcome::Certified(round_up(worst + extra)))
+    run.left = work;
+    run.hints = CertHints {
+        passed_from,
+        third_passes,
+        no_third,
+    };
+    Ok(Some(run))
 }
 
 /// Second-order (Taylor) bound on `|fitted - Φ∘orig|` over one UV cell, for a map that
