@@ -21,6 +21,7 @@ use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::deform::smooth::smooth_rounds;
 use crate::deform::surface_map::{surface_jet_ivl, PreparedSurface};
 use crate::deform::{Box3, Hessian3, SpaceMap, Third3};
 use crate::error::{EntityRef, Result, SolidError};
@@ -82,6 +83,13 @@ const CERT_CELLS_PER_START_CELL: usize = 256;
 /// tolerance passes only on cells quartered many times over, while a fit with twice the samples
 /// costs little more to make and passes on far coarser cells.
 const SAMPLED_FIT_SHARE: f64 = 0.25;
+
+/// How near, in millimetres, a fit is brought while it takes at most [`CLOSE_UP_TO`] samples a
+/// direction: near enough that edges and faces meet well within the kernel's own edge tolerance
+/// (2e-5), and that faces meeting smoothly still do.
+const CLOSE_FIT: f64 = 5e-7;
+/// See [`CLOSE_FIT`].
+const CLOSE_UP_TO: usize = 96;
 
 /// Maximum sub-intervals inspected while certifying one curve fit, boundary edge, or trim gap.
 const MAX_CERT_CURVE_SPANS: usize = 4_096;
@@ -514,6 +522,25 @@ fn deform_brep_with(
         }
     };
     phase("prepare");
+    // 0. Round faces and edges the map has no exact image for run evenly by angle from here on,
+    //    so that their refits are smooth throughout (see [`crate::deform::smooth`]): a fillet
+    //    along a deformed boss then has no joint to cross. Not within a tolerance so fine that
+    //    the stand-ins' distance would count.
+    if options.tolerance >= SMOOTH_FROM
+        && std::env::var("SC_DEFORM_SMOOTH").map_or(true, |v| v != "0")
+    {
+        smooth_inexact(
+            k,
+            &mut out,
+            map,
+            exact,
+            &selected_faces,
+            &affected_edges,
+            PIECE_SHARE * fit_tol,
+        )?;
+        phase("rounds smoothed");
+    }
+
     // 1. Precompute mapped vertices.
     let mut mapped_vertices: BTreeMap<VertexId, Point3> = BTreeMap::new();
     for &v in &affected_vertices {
@@ -561,31 +588,14 @@ fn deform_brep_with(
         let piece = if pieces.is_empty() {
             None
         } else {
-            let surface = out
-                .face(f)?
-                .surface
-                .clone()
-                .ok_or_else(|| SolidError::invalid_input(OP, "face surface"))?;
-            // lattice-deform: the piece need only agree with the map on the face, not on the
-            // whole box of its trims (a fillet's curved end trims put the box's corners past
-            // a twist's end plane, where no piece agrees with it). Every box is met with the
-            // face's tight box (proved over the trimmed face).
-            let clip = face_clip_box(k, &out, f)?;
-            let within = match &framed {
-                Some((b, ids)) => match ids.get_at(Some(EntityRef::Face(f)))? {
-                    Some(EntityRef::Face(g)) => face_clip_box(k, b, g)?,
-                    _ => None,
-                },
-                None => None,
-            };
-            surface_piece(
+            face_piece(
                 k,
+                &out,
+                f,
                 map,
-                &surface,
                 &trims,
                 PIECE_SHARE * fit_tol,
-                clip,
-                within,
+                framed.as_ref(),
             )?
         };
         let surface = out
@@ -983,6 +993,103 @@ fn deform_brep_with(
     }
 
     Ok(out)
+}
+
+/// Finest tolerance at which round faces are smoothed first.
+const SMOOTH_FROM: f64 = 1e-5;
+
+/// The piece of `map` that agrees with it on face `f` to within `share`, with its slack
+/// ([`surface_piece`]).
+fn face_piece(
+    k: &Kernel,
+    out: &Brep,
+    f: FaceId,
+    map: &dyn SpaceMap,
+    trims: &Extent2d,
+    share: f64,
+    framed: Option<&(
+        Brep,
+        crate::topology::proto_topology::p1::CopyBrepMap<EntityRef>,
+    )>,
+) -> Result<Option<(usize, f64)>> {
+    let surface = out
+        .face(f)?
+        .surface
+        .clone()
+        .ok_or_else(|| SolidError::invalid_input(OP, "face surface"))?;
+    // lattice-deform: the piece need only agree with the map on the face, not on the
+    // whole box of its trims (a fillet's curved end trims put the box's corners past
+    // a twist's end plane, where no piece agrees with it). Every box is met with the
+    // face's tight box (proved over the trimmed face).
+    let clip = face_clip_box(k, out, f)?;
+    let within = match framed {
+        Some((b, ids)) => match ids.get_at(Some(EntityRef::Face(f)))? {
+            Some(EntityRef::Face(g)) => face_clip_box(k, b, g)?,
+            _ => None,
+        },
+        None => None,
+    };
+    surface_piece(k, map, &surface, trims, share, clip, within)
+}
+
+/// [`smooth_rounds`] on the faces and edges that `map` (or the piece of it that holds each)
+/// has no exact image for.
+fn smooth_inexact(
+    k: &mut Kernel,
+    out: &mut Brep,
+    map: &dyn SpaceMap,
+    exact: bool,
+    faces: &BTreeSet<FaceId>,
+    edges: &BTreeSet<EdgeId>,
+    share: f64,
+) -> Result<()> {
+    let pieces = map.pieces();
+    let framed = if pieces.is_empty() {
+        None
+    } else {
+        framed_copy(k, out, map)?
+    };
+    let of = |piece: Option<(usize, f64)>| {
+        piece
+            .and_then(|(i, _)| pieces.get(i))
+            .map_or(map, AsRef::as_ref)
+    };
+    let mut round = BTreeSet::new();
+    for &f in faces {
+        let domain = face_uv_domain(k, out, f)?;
+        let trims = calculate_uv_domain_from_uv_trim_curves(k, out, f, true, false, false)?.domain;
+        let Some(surface) = out.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            continue;
+        }
+        let piece = if pieces.is_empty() {
+            None
+        } else {
+            face_piece(k, out, f, map, &trims, share, framed.as_ref())?
+        };
+        if !(exact && of(piece).exact_surface(k, surface, &domain)?.is_some()) {
+            round.insert(f);
+        }
+    }
+    let mut circles = BTreeSet::new();
+    for &e in edges {
+        let Some(curve) = topo_edge::curve(out, e)? else {
+            continue;
+        };
+        let interval = topo_edge::interval(out, e)?;
+        let piece = if pieces.is_empty() {
+            None
+        } else {
+            curve_piece(map, curve, interval, share)?
+        };
+        if !(exact && of(piece).exact_curve(k, curve, interval)?.is_some()) {
+            circles.insert(e);
+        }
+    }
+    smooth_rounds(k, out, &round, &circles)?;
+    Ok(())
 }
 
 fn is_closed_solid(b: &Brep) -> Result<bool> {
@@ -1795,8 +1902,118 @@ fn span_params_knots_each(b: &[f64], pers: &[usize]) -> (Vec<f64>, Vec<f64>) {
     (params, knots)
 }
 
+/// The knots of the cubic that interpolates samples at `params` and closes on itself smoothly:
+/// a knot at every sample, two control points more than samples, settled by [`seam_rows`].
+fn closed_knots(params: &[f64]) -> Vec<f64> {
+    let (a, b) = (params[0], params[params.len() - 1]);
+    let mut knots = vec![a; 3];
+    knots.extend_from_slice(params);
+    knots.extend([b; 3]);
+    knots
+}
+
+/// The two conditions that a clamped cubic on `knots` leaves its end as it starts: the first and
+/// the second derivatives agree (right-hand sides zero).
+fn seam_rows(knots: &[f64]) -> [Vec<f64>; 2] {
+    let n = knots.len() - 4;
+    let (h1, h2) = (knots[4] - knots[3], knots[5] - knots[3]);
+    let (g1, g2) = (knots[n] - knots[n - 1], knots[n] - knots[n - 2]);
+    let mut first = vec![0.0; n];
+    let mut second = vec![0.0; n];
+    // Scaled by the first span, so that both weigh as the interpolation rows do.
+    first[0] -= 1.0;
+    first[1] += 1.0;
+    first[n - 1] -= h1 / g1;
+    first[n - 2] += h1 / g1;
+    second[0] += 1.0;
+    second[1] -= 1.0 + h1 / h2;
+    second[2] += h1 / h2;
+    let s = h1 * h1 / g1;
+    second[n - 1] -= s / g1;
+    second[n - 2] += s / g1 + s / g2;
+    second[n - 3] -= s / g2;
+    [first, second]
+}
+
+/// Whether `at` (position, first and second derivative) is the same at both ends of a range
+/// `span` long, so that what it runs through closes on itself smoothly.
+fn closes(a: [Vec3; 3], b: [Vec3; 3], span: f64) -> bool {
+    let size = a[0].length().max(1.0);
+    let bend = a[2].length().max(b[2].length()).max(size / (span * span));
+    let speed = a[1].length().max(b[1].length()).max(size / span);
+    (a[0] - b[0]).length() <= 1e-9 * size
+        && (a[1] - b[1]).length() <= 1e-6 * speed
+        && (a[2] - b[2]).length() <= 1e-4 * bend
+}
+
+/// Whether `surface` closes on itself smoothly over `dom`, along u and along v.
+fn closes_smoothly(k: &Kernel, surface: &Surface, dom: &Extent2d) -> Result<(bool, bool)> {
+    let Some(prep) = PreparedSurface::of(k, surface)? else {
+        return Ok((false, false));
+    };
+    let mid = |x: V3<Ivl>| {
+        Vec3::new(
+            0.5 * (x.x.lo + x.x.hi),
+            0.5 * (x.y.lo + x.y.hi),
+            0.5 * (x.z.lo + x.z.hi),
+        )
+    };
+    let (u0, u1, v0, v1) = (dom.u_min(), dom.u_max(), dom.v_min(), dom.v_max());
+    let (mut cu, mut cv) = (true, true);
+    for i in 0..=4 {
+        let f = f64::from(i) / 4.0;
+        let (u, v) = (u0 + f * (u1 - u0), v0 + f * (v1 - v0));
+        let jet = |u: f64, v: f64| prep.jet_ivl(Ivl::from(u), Ivl::from(v), 2);
+        if cu {
+            cu = match (jet(u0, v)?, jet(u1, v)?) {
+                (Some(a), Some(b)) => closes(
+                    [mid(a.p), mid(a.su), mid(a.suu)],
+                    [mid(b.p), mid(b.su), mid(b.suu)],
+                    u1 - u0,
+                ),
+                _ => false,
+            };
+        }
+        if cv {
+            cv = match (jet(u, v0)?, jet(u, v1)?) {
+                (Some(a), Some(b)) => closes(
+                    [mid(a.p), mid(a.sv), mid(a.svv)],
+                    [mid(b.p), mid(b.sv), mid(b.svv)],
+                    v1 - v0,
+                ),
+                _ => false,
+            };
+        }
+    }
+    Ok((cu, cv))
+}
+
+/// Whether `curve` closes on itself smoothly over `[t0, t1]`.
+fn curve_closes_smoothly(curve: &Curve, t0: f64, t1: f64) -> Result<bool> {
+    let mid = |x: V3<Ivl>| {
+        Vec3::new(
+            0.5 * (x.x.lo + x.x.hi),
+            0.5 * (x.y.lo + x.y.hi),
+            0.5 * (x.z.lo + x.z.hi),
+        )
+    };
+    Ok(
+        match (
+            curve_jet2_ivl(curve, Ivl::from(t0))?,
+            curve_jet2_ivl(curve, Ivl::from(t1))?,
+        ) {
+            (Some(a), Some(b)) => closes(
+                [mid(a.0), mid(a.1), mid(a.2)],
+                [mid(b.0), mid(b.1), mid(b.2)],
+                t1 - t0,
+            ),
+            _ => false,
+        },
+    )
+}
+
 /// Row of all cubic-or-other B-spline basis values at `t` (NURBS Book A2.1/A2.2), length `ncp`.
-fn basis_row(knots: &[f64], p: usize, t: f64, ncp: usize) -> Vec<f64> {
+pub(crate) fn basis_row(knots: &[f64], p: usize, t: f64, ncp: usize) -> Vec<f64> {
     let mut span = p;
     if t >= knots[ncp] {
         span = ncp - 1;
@@ -1867,7 +2084,10 @@ fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<[f64; 3]>) -> Option<Vec<[f64; 3
 
 /// Solves `a · x = b` for many right-hand sides at once (rows of `b`), one elimination with
 /// partial pivoting; `None` when singular.
-fn solve_dense_rows(mut a: Vec<Vec<f64>>, mut b: Vec<Vec<f64>>) -> Option<Vec<Vec<f64>>> {
+pub(crate) fn solve_dense_rows(
+    mut a: Vec<Vec<f64>>,
+    mut b: Vec<Vec<f64>>,
+) -> Option<Vec<Vec<f64>>> {
     let n = a.len();
     let w = b.first().map_or(0, Vec::len);
     for col in 0..n {
@@ -1914,32 +2134,43 @@ fn solve_dense_rows(mut a: Vec<Vec<f64>>, mut b: Vec<Vec<f64>>) -> Option<Vec<Ve
 }
 
 /// Bicubic interpolation of `grid` at `us × vs` with the given (possibly multiple-knot) knot
-/// vectors, by dense collocation (the kernel's banded routine accepts simple knots only).
+/// vectors, by dense collocation (the kernel's banded routine accepts simple knots only). A
+/// direction that is `closed` runs on [`closed_knots`] and joins its own start smoothly.
 fn interp_dense(
     grid: &[Vec<Vec3>],
     us: &[f64],
     vs: &[f64],
     knu_vec: Vec<f64>,
     knv_vec: Vec<f64>,
+    (closed_u, closed_v): (bool, bool),
 ) -> Result<crate::nurbs::srf_basic::Surface> {
     use crate::nurbs::crv_fit::p1::FitPoint;
-    let (nu, nv) = (us.len(), vs.len());
-    let au: Vec<Vec<f64>> = us.iter().map(|&t| basis_row(&knu_vec, 3, t, nu)).collect();
-    let av: Vec<Vec<f64>> = vs.iter().map(|&t| basis_row(&knv_vec, 3, t, nv)).collect();
+    let (nu, nv) = (knu_vec.len() - 4, knv_vec.len() - 4);
+    let mut au: Vec<Vec<f64>> = us.iter().map(|&t| basis_row(&knu_vec, 3, t, nu)).collect();
+    let mut av: Vec<Vec<f64>> = vs.iter().map(|&t| basis_row(&knv_vec, 3, t, nv)).collect();
+    if closed_u {
+        au.extend(seam_rows(&knu_vec));
+    }
+    if closed_v {
+        av.extend(seam_rows(&knv_vec));
+    }
     let singular = || SolidError::invalid_input(OP, "span-wise interpolation matrix is singular");
     // u direction: all columns in one elimination (row i holds the nv points of grid row i).
-    let rhs: Vec<Vec<f64>> = (0..nu)
-        .map(|i| grid[i].iter().flat_map(|p| [p.x, p.y, p.z]).collect())
+    let mut rhs: Vec<Vec<f64>> = grid
+        .iter()
+        .map(|r| r.iter().flat_map(|p| [p.x, p.y, p.z]).collect())
         .collect();
+    rhs.resize(nu, vec![0.0; 3 * vs.len()]);
     let tmp = solve_dense_rows(au, rhs).ok_or_else(singular)?;
     // v direction: the transposed problem, all rows at once (row j holds the nu points).
-    let rhs: Vec<Vec<f64>> = (0..nv)
+    let mut rhs: Vec<Vec<f64>> = (0..vs.len())
         .map(|j| {
             (0..nu)
                 .flat_map(|i| [tmp[i][3 * j], tmp[i][3 * j + 1], tmp[i][3 * j + 2]])
                 .collect()
         })
         .collect();
+    rhs.resize(nv, vec![0.0; 3 * nu]);
     let x = solve_dense_rows(av, rhs).ok_or_else(singular)?;
     let mut pts: Vec<Vec<Vec3>> = (0..nu)
         .map(|i| {
@@ -1960,12 +2191,12 @@ fn interp_dense(
             .all(|p| (*p - c).length() <= POLE_SPREAD)
             .then_some(c)
     };
-    for (gi, ci) in [(0, 0), (nu - 1, nu - 1)] {
+    for (gi, ci) in [(0, 0), (us.len() - 1, nu - 1)] {
         if let Some(c) = collapse(&grid[gi]) {
             pts[ci].iter_mut().for_each(|p| *p = c);
         }
     }
-    for (gj, cj) in [(0, 0), (nv - 1, nv - 1)] {
+    for (gj, cj) in [(0, 0), (vs.len() - 1, nv - 1)] {
         let col: Vec<Vec3> = grid.iter().map(|r| r[gj]).collect();
         if let Some(c) = collapse(&col) {
             pts.iter_mut().for_each(|r| r[cj] = c);
@@ -2000,9 +2231,20 @@ fn refit_surface_spans(
         .chain([domain.v_max()])
         .collect();
     let (mu, mv) = (bu.len() - 1, bv.len() - 1);
-    // Start near the single-span fit's 5 samples, at least 3 intervals (a cubic) per span.
-    let mut pu = vec![4usize.div_ceil(mu).max(3); mu];
-    let mut pv = vec![4usize.div_ceil(mv).max(3); mv];
+    // A face that closes on itself smoothly is fitted so, or a fillet stops at its seam.
+    let (closed_u, closed_v) = closes_smoothly(k, surface, domain)?;
+    let closed = (closed_u && mu == 1, closed_v && mv == 1);
+    // Start near the single-span fit's 5 samples, at least 3 intervals (a cubic) per span; a
+    // closed one, a full turn, from 16.
+    let start = |m: usize, closed: bool| {
+        if closed {
+            16
+        } else {
+            4usize.div_ceil(m).max(3)
+        }
+    };
+    let mut pu = vec![start(mu, closed.0); mu];
+    let mut pv = vec![start(mv, closed.1); mv];
     let span_of = |b: &[f64], x: f64| b.windows(2).position(|w| x < w[1]).unwrap_or(b.len() - 2);
     // A span may double while it stays within its own budget, its direction's, and the grid's
     // (the certifier's cell cap: as many cells as the old uniform 257 × 257 grid).
@@ -2013,8 +2255,14 @@ fn refit_surface_spans(
             && (n + 1) * (other + 1) <= MAX_SPAN_SAMPLES * MAX_SPAN_SAMPLES
     };
     loop {
-        let (us, knu_vec) = span_params_knots_each(&bu, &pu);
-        let (vs, knv_vec) = span_params_knots_each(&bv, &pv);
+        let (us, mut knu_vec) = span_params_knots_each(&bu, &pu);
+        let (vs, mut knv_vec) = span_params_knots_each(&bv, &pv);
+        if closed.0 {
+            knu_vec = closed_knots(&us);
+        }
+        if closed.1 {
+            knv_vec = closed_knots(&vs);
+        }
         let mut grid: Vec<Vec<Vec3>> = Vec::with_capacity(us.len());
         for &u in &us {
             let mut row = Vec::with_capacity(vs.len());
@@ -2024,7 +2272,22 @@ fn refit_surface_spans(
             }
             grid.push(row);
         }
-        let nurb = interp_dense(&grid, &us, &vs, knu_vec, knv_vec)?;
+        // Both ends of a closed direction are the same points, to the last digit.
+        if closed.0 {
+            let first = grid[0].clone();
+            if let Some(last) = grid.last_mut() {
+                *last = first;
+            }
+        }
+        if closed.1 {
+            for row in &mut grid {
+                let first = row[0];
+                if let Some(last) = row.last_mut() {
+                    *last = first;
+                }
+            }
+        }
+        let nurb = interp_dense(&grid, &us, &vs, knu_vec, knv_vec, closed)?;
         let candidate = Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)));
         // jamnut's sampled check, per span: where the fit's error sampled midway between its
         // samples already uses more than `SAMPLED_FIT_SHARE` of `tol`, those spans are doubled
@@ -2038,6 +2301,16 @@ fn refit_surface_spans(
                 let got = candidate.evaluate_point(k, Point2::new(u, v))?;
                 Ok((got - want).length())
             };
+            // While it is cheap, much closer than asked: what comes after (a fillet, a shell)
+            // works to the kernel's own fine tolerances, not to the deform's.
+            let near = |n: usize| {
+                if n * 2 <= CLOSE_UP_TO {
+                    big.min(CLOSE_FIT)
+                } else {
+                    big
+                }
+            };
+            let (big_u, big_v) = (near(pu.iter().sum()), near(pv.iter().sum()));
             let (mut su, mut sv) = (vec![false; mu], vec![false; mv]);
             let mut worst = 0.0_f64;
             for pu_ in us.windows(2) {
@@ -2050,13 +2323,13 @@ fn refit_surface_spans(
                     let iv_ = span_of(&bv, vm);
                     let (e_u, e_v, e_c) = (err_at(um, va)?, err_at(ua, vm)?, err_at(um, vm)?);
                     worst = worst.max(e_u).max(e_v).max(e_c);
-                    if e_u > big {
+                    if e_u > big_u {
                         su[iu_] = true;
                     }
-                    if e_v > big {
+                    if e_v > big_v {
                         sv[iv_] = true;
                     }
-                    if e_c > big && e_u <= big && e_v <= big {
+                    if e_c > big_u.max(big_v) && e_u <= big_u && e_v <= big_v {
                         su[iu_] = true;
                         sv[iv_] = true;
                     }
@@ -3301,6 +3574,11 @@ fn refit_curve_from(
         Some(Ok(nc)) => kink_knots(&nc.u, nc.p, (t0, t1)),
         _ => Vec::new(),
     };
+    let closed = tbreaks.is_empty() && curve_closes_smoothly(curve, t0, t1)?;
+    if closed {
+        // As close as four quarters of the usual start: a wall's rims then stay near its lines.
+        nt = nt.max(33);
+    }
     loop {
         let (ts, joined) = piece_params(t0, t1, &tbreaks, nt)?;
         let mut pts: Vec<Vec3> = Vec::new();
@@ -3339,6 +3617,12 @@ fn refit_curve_from(
                 i0 += step;
             }
             NurbCurve::new(cpts, 3, uk)?
+        } else if closed && deg == 3 && ts.len() > 4 {
+            use crate::nurbs::crv_fit::p1::FitPoint;
+            let knots = closed_knots(&ts);
+            let points = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let cpts = interp_dense_curve(&ts, points, &knots, true)?;
+            NurbCurve::new(cpts.into_iter().map(|p| p.to_cpoint()).collect(), 3, knots)?
         } else {
             let uk = interp_knot_vector(&ts, deg)?;
             let knt = KnotVector::from_slice(&uk)?;
@@ -3394,6 +3678,26 @@ fn curve_breaks(k: &Kernel, curve: &Curve, t0: f64, t1: f64) -> Vec<f64> {
     }
 }
 
+/// Control points of the cubic on `knots` through `points` at `ts`, joining its own start
+/// smoothly where `closed` (on [`closed_knots`]).
+fn interp_dense_curve(
+    ts: &[f64],
+    mut points: Vec<[f64; 3]>,
+    knots: &[f64],
+    closed: bool,
+) -> Result<Vec<Vec3>> {
+    let n = knots.len() - 4;
+    let mut a: Vec<Vec<f64>> = ts.iter().map(|&t| basis_row(knots, 3, t, n)).collect();
+    if closed {
+        a.extend(seam_rows(knots));
+        points.resize(n, [0.0; 3]);
+    }
+    let x = solve_dense(a, points).ok_or_else(|| {
+        SolidError::invalid_input(OP, "span-wise curve interpolation matrix is singular")
+    })?;
+    Ok(x.into_iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect())
+}
+
 /// [`refit_curve`] span by span between [`curve_breaks`], C¹ double knots at the joints
 /// (see `span_params_knots`), dense collocation, per-span doubling up to `MAX_CURVE_SPAN_SAMPLES`.
 fn refit_curve_spans(
@@ -3412,10 +3716,18 @@ fn refit_curve_spans(
         .chain([t1])
         .collect();
     let m = b.len() - 1;
-    let mut per = 8usize.div_ceil(m).max(3);
+    let closed = m == 1 && curve_closes_smoothly(curve, t0, t1)?;
+    let mut per = if closed {
+        16
+    } else {
+        8usize.div_ceil(m).max(3)
+    };
     loop {
-        let (ts, knots) = span_params_knots(&b, per);
+        let (ts, mut knots) = span_params_knots(&b, per);
         let n = ts.len();
+        if closed {
+            knots = closed_knots(&ts);
+        }
         let mut rhs: Vec<[f64; 3]> = Vec::with_capacity(n);
         for (idx, &t) in ts.iter().enumerate() {
             let p = match (idx, start_pt, end_pt) {
@@ -3425,13 +3737,9 @@ fn refit_curve_spans(
             };
             rhs.push([p.x, p.y, p.z]);
         }
-        let a: Vec<Vec<f64>> = ts.iter().map(|&t| basis_row(&knots, 3, t, n)).collect();
-        let x = solve_dense(a, rhs).ok_or_else(|| {
-            SolidError::invalid_input(OP, "span-wise curve interpolation matrix is singular")
-        })?;
-        let cpts = x
+        let cpts = interp_dense_curve(&ts, rhs, &knots, closed)?
             .into_iter()
-            .map(|p| Vec3::new(p[0], p[1], p[2]).to_cpoint())
+            .map(|p| p.to_cpoint())
             .collect();
         let nurb = NurbCurve::new(cpts, 3, knots)?;
         let candidate = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)));
@@ -3448,7 +3756,12 @@ fn refit_curve_spans(
                     worst = worst.max((candidate.evaluate_point(k, t)? - want).length());
                 }
             }
-            if worst > SAMPLED_FIT_SHARE * tol {
+            let close = if m * per * 2 <= CLOSE_UP_TO {
+                CLOSE_FIT
+            } else {
+                f64::INFINITY
+            };
+            if worst > close.min(SAMPLED_FIT_SHARE * tol) {
                 if diag() {
                     eprintln!("[diag] refit_curve_spans spans {m} per-span {per}: sampled error {worst:.3e}, refined before proving");
                 }

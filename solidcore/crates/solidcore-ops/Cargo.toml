@@ -38,6 +38,10 @@ name = "fixes"
 path = "tests/fixes.rs"
 
 [[test]]
+name = "fillet_after_deform"
+path = "tests/fillet_after_deform.rs"
+
+[[test]]
 name = "issue_3012_filleted_boxes_apart"
 path = "tests/issue_3012_filleted_boxes_apart.rs"
 
