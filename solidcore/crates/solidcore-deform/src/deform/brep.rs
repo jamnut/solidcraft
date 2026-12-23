@@ -526,9 +526,7 @@ fn deform_brep_with(
     //    so that their refits are smooth throughout (see [`crate::deform::smooth`]): a fillet
     //    along a deformed boss then has no joint to cross. Not within a tolerance so fine that
     //    the stand-ins' distance would count.
-    if options.tolerance >= SMOOTH_FROM
-        && std::env::var("SC_DEFORM_SMOOTH").map_or(true, |v| v != "0")
-    {
+    if options.tolerance >= SMOOTH_FROM {
         smooth_inexact(
             k,
             &mut out,

@@ -42,7 +42,6 @@ const DEG: usize = 5;
 /// A trim's largest miss, as a share of its face's parameter range.
 const TRIM_MISS: f64 = 1e-8;
 
-
 /// One arc of a rational quadratic: its parameter range, the angle it starts at and half the
 /// angle it turns.
 #[derive(Clone, Copy)]
@@ -62,13 +61,22 @@ pub(crate) struct Even {
 
 impl Even {
     fn range(&self) -> (f64, f64) {
-        (self.arcs.first().map_or(0.0, |a| a.lo), self.arcs.last().map_or(0.0, |a| a.hi))
+        (
+            self.arcs.first().map_or(0.0, |a| a.lo),
+            self.arcs.last().map_or(0.0, |a| a.hi),
+        )
     }
 
     /// The even parameter of the arcs' own parameter `t`.
     fn even_of(&self, t: f64) -> f64 {
         let (lo, hi) = self.range();
-        let Some(a) = self.arcs.iter().rev().find(|a| t >= a.lo).or(self.arcs.first()) else {
+        let Some(a) = self
+            .arcs
+            .iter()
+            .rev()
+            .find(|a| t >= a.lo)
+            .or(self.arcs.first())
+        else {
             return t;
         };
         let x = (t - a.lo) / (a.hi - a.lo);
@@ -81,7 +89,13 @@ impl Even {
     fn own_of(&self, s: f64) -> f64 {
         let (lo, hi) = self.range();
         let angle = (s - lo) / (hi - lo) * self.turn;
-        let Some(a) = self.arcs.iter().rev().find(|a| angle >= a.from).or(self.arcs.first()) else {
+        let Some(a) = self
+            .arcs
+            .iter()
+            .rev()
+            .find(|a| angle >= a.from)
+            .or(self.arcs.first())
+        else {
             return s;
         };
         let psi = 0.5 * (angle - a.from);
@@ -113,7 +127,11 @@ fn arcs_of(knots: &[f64], deg: usize, lines: &[Vec<[f64; 4]>]) -> Option<(Even, 
         }
         let mut cos = None;
         for l in lines {
-            let (w0, w1, w2) = (l.first()?[3], l.get(2 * i + 1)?[3] / l.first()?[3], l.get(2 * i + 2)?[3] / l.first()?[3]);
+            let (w0, w1, w2) = (
+                l.first()?[3],
+                l.get(2 * i + 1)?[3] / l.first()?[3],
+                l.get(2 * i + 2)?[3] / l.first()?[3],
+            );
             if !(w0 > 0.0) || (w2 - 1.0).abs() > 1e-9 || !(w1 > 1e-3 && w1 < 1.0 - 1e-9) {
                 return None;
             }
@@ -143,7 +161,10 @@ fn arcs_of(knots: &[f64], deg: usize, lines: &[Vec<[f64; 4]>]) -> Option<(Even, 
             return None;
         }
         for (i, a) in even.arcs.iter().enumerate() {
-            for (j, angle, r) in [(2 * i + 1, a.from + a.half, 1.0 / det::cos(a.half)), (2 * i + 2, a.from + 2.0 * a.half, 1.0)] {
+            for (j, angle, r) in [
+                (2 * i + 1, a.from + a.half, 1.0 / det::cos(a.half)),
+                (2 * i + 2, a.from + 2.0 * a.half, 1.0),
+            ] {
                 let want = c + x * (r * det::cos(angle)) + y * (r * det::sin(angle));
                 if (point(l, j)? - want).length() > slack {
                     return None;
@@ -184,7 +205,13 @@ impl Ring {
         }
         let h = even.turn / spans as f64;
         let (lo, hi) = even.range();
-        let at = |i: usize| if i == spans { hi } else { lo + (hi - lo) * i as f64 / spans as f64 };
+        let at = |i: usize| {
+            if i == spans {
+                hi
+            } else {
+                lo + (hi - lo) * i as f64 / spans as f64
+            }
+        };
         let mut knots = vec![lo; DEG + 1];
         knots.extend((1..spans).map(at));
         knots.extend([hi; DEG + 1]);
@@ -192,7 +219,9 @@ impl Ring {
         let level = (66.0 + 52.0 * det::cos(h) + 2.0 * det::cos(2.0 * h)) / 120.0;
         // The unclamped spline read at the clamped one's own places gives its control points.
         let far = 3 * DEG;
-        let loose: Vec<f64> = (0..=spans + 2 * far).map(|i| i as f64 - far as f64).collect();
+        let loose: Vec<f64> = (0..=spans + 2 * far)
+            .map(|i| i as f64 - far as f64)
+            .collect();
         let loose_n = loose.len() - DEG - 1;
         let mut rows = Vec::with_capacity(n);
         let mut want = Vec::with_capacity(n);
@@ -210,7 +239,10 @@ impl Ring {
             }
             want.push(vec![c / level, s / level]);
         }
-        let mut points: Vec<[f64; 2]> = solve_dense_rows(rows, want)?.iter().map(|r| Some([*r.first()?, *r.get(1)?])).collect::<Option<_>>()?;
+        let mut points: Vec<[f64; 2]> = solve_dense_rows(rows, want)?
+            .iter()
+            .map(|r| Some([*r.first()?, *r.get(1)?]))
+            .collect::<Option<_>>()?;
         if let Some(p) = points.first_mut() {
             *p = [1.0, 0.0];
         }
@@ -238,7 +270,12 @@ impl Ring {
 
 fn cpoint([x, y, z, w]: [f64; 4], plain: bool) -> CPoint {
     if plain {
-        CPoint { x: x / w, y: y / w, z: z / w, w: NOW }
+        CPoint {
+            x: x / w,
+            y: y / w,
+            z: z / w,
+            w: NOW,
+        }
     } else {
         CPoint { x, y, z, w }
     }
@@ -246,7 +283,9 @@ fn cpoint([x, y, z, w]: [f64; 4], plain: bool) -> CPoint {
 
 fn turned<T: Copy>(m: &[Vec<T>]) -> Vec<Vec<T>> {
     let n = m.first().map_or(0, Vec::len);
-    (0..n).map(|j| m.iter().filter_map(|r| r.get(j).copied()).collect()).collect()
+    (0..n)
+        .map(|j| m.iter().filter_map(|r| r.get(j).copied()).collect())
+        .collect()
 }
 
 struct SmoothFace {
@@ -261,17 +300,34 @@ fn smooth_surface(k: &Kernel, surface: &Surface) -> Result<Option<SmoothFace>> {
     if matches!(surface.kind(), SurfaceKind::Plane(_)) || surface.procedural_sweep().is_some() {
         return Ok(None);
     }
-    let Some(form) = as_b_spline(k, surface)? else { return Ok(None) };
-    let Ok(n) = Nurbs::of(&form) else { return Ok(None) };
-    let Some(made) = smooth_net(&n) else { return Ok(None) };
+    let Some(form) = as_b_spline(k, surface)? else {
+        return Ok(None);
+    };
+    let Ok(n) = Nurbs::of(&form) else {
+        return Ok(None);
+    };
+    let Some(made) = smooth_net(&n) else {
+        return Ok(None);
+    };
     // The same surface where the kernel evaluates it, whatever form it keeps.
     let (ur, vr) = (ends(&n.u), ends(&n.v));
-    let (Some((u0, u1)), Some((v0, v1))) = (ur, vr) else { return Ok(None) };
+    let (Some((u0, u1)), Some((v0, v1))) = (ur, vr) else {
+        return Ok(None);
+    };
     for i in 0..=12 {
         for j in 0..=12 {
-            let (u, v) = (u0 + (u1 - u0) * f64::from(i) / 12.0, v0 + (v1 - v0) * f64::from(j) / 12.0);
-            let to = Point2::new(made.u.as_ref().map_or(u, |e| e.even_of(u)), made.v.as_ref().map_or(v, |e| e.even_of(v)));
-            let (a, b) = (surface.evaluate_point(k, Point2::new(u, v))?, made.surface.evaluate_point(k, to)?);
+            let (u, v) = (
+                u0 + (u1 - u0) * f64::from(i) / 12.0,
+                v0 + (v1 - v0) * f64::from(j) / 12.0,
+            );
+            let to = Point2::new(
+                made.u.as_ref().map_or(u, |e| e.even_of(u)),
+                made.v.as_ref().map_or(v, |e| e.even_of(v)),
+            );
+            let (a, b) = (
+                surface.evaluate_point(k, Point2::new(u, v))?,
+                made.surface.evaluate_point(k, to)?,
+            );
             if (a - b).length() > 5.0 * MISS {
                 return Ok(None);
             }
@@ -286,11 +342,14 @@ fn ends(knots: &[f64]) -> Option<(f64, f64)> {
 
 fn smooth_net(n: &Nurbs) -> Option<SmoothFace> {
     // Rows run along v, one for each control point along u.
-    let rows: Vec<Vec<[f64; 4]>> = n
-        .pw
-        .chunks_exact(4 * n.nv)
-        .map(|r| r.chunks_exact(4).filter_map(|c| <[f64; 4]>::try_from(c).ok()).collect())
-        .collect();
+    let rows: Vec<Vec<[f64; 4]>> =
+        n.pw.chunks_exact(4 * n.nv)
+            .map(|r| {
+                r.chunks_exact(4)
+                    .filter_map(|c| <[f64; 4]>::try_from(c).ok())
+                    .collect()
+            })
+            .collect();
     let cols = turned(&rows);
     let u = arcs_of(&n.u, n.p, &cols).filter(|(e, _)| e.arcs.len() > 1);
     let v = arcs_of(&n.v, n.q, &rows).filter(|(e, _)| e.arcs.len() > 1);
@@ -300,20 +359,35 @@ fn smooth_net(n: &Nurbs) -> Option<SmoothFace> {
     let (mut net, mut p, mut q, mut ku, mut kv) = (rows, n.p, n.q, n.u.clone(), n.v.clone());
     if let Some((e, r)) = &u {
         let ring = Ring::new(e, *r)?;
-        net = turned(&cols.iter().map(|l| ring.along(e, l)).collect::<Option<Vec<_>>>()?);
+        net = turned(
+            &cols
+                .iter()
+                .map(|l| ring.along(e, l))
+                .collect::<Option<Vec<_>>>()?,
+        );
         (p, ku) = (DEG, ring.knots);
     }
     if let Some((e, r)) = &v {
         let ring = Ring::new(e, *r)?;
-        net = net.iter().map(|l| ring.along(e, l)).collect::<Option<_>>()?;
+        net = net
+            .iter()
+            .map(|l| ring.along(e, l))
+            .collect::<Option<_>>()?;
         (q, kv) = (DEG, ring.knots);
     }
     let w = net.first()?.first()?[3];
     let plain = net.iter().flatten().all(|c| (c[3] - w).abs() <= 1e-14 * w);
-    let net = net.into_iter().map(|r| r.into_iter().map(|c| cpoint(c, plain)).collect()).collect();
+    let net = net
+        .into_iter()
+        .map(|r| r.into_iter().map(|c| cpoint(c, plain)).collect())
+        .collect();
     let nurb = crate::nurbs::srf_basic::Surface::new(net, p, q, ku, kv).ok()?;
     let surface = Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)));
-    Some(SmoothFace { surface, u: u.map(|x| x.0), v: v.map(|x| x.0) })
+    Some(SmoothFace {
+        surface,
+        u: u.map(|x| x.0),
+        v: v.map(|x| x.0),
+    })
 }
 
 struct SmoothEdge {
@@ -325,57 +399,117 @@ struct SmoothEdge {
 
 /// `curve` running evenly by angle, where it is a circle's arc and `interval` lies on it.
 fn smooth_curve(k: &Kernel, curve: &Curve, interval: Extent1d) -> Result<Option<SmoothEdge>> {
-    let Some(Ok(n)) = curve.b_spline_base().map(NurbsCurve::of) else { return Ok(None) };
-    let line: Vec<[f64; 4]> = n.pw.chunks_exact(4).filter_map(|c| <[f64; 4]>::try_from(c).ok()).collect();
+    let Some(Ok(n)) = curve.b_spline_base().map(NurbsCurve::of) else {
+        return Ok(None);
+    };
+    let line: Vec<[f64; 4]> =
+        n.pw.chunks_exact(4)
+            .filter_map(|c| <[f64; 4]>::try_from(c).ok())
+            .collect();
     let lines = [line];
-    let Some((even, radius)) = arcs_of(&n.u, n.p, &lines) else { return Ok(None) };
+    let Some((even, radius)) = arcs_of(&n.u, n.p, &lines) else {
+        return Ok(None);
+    };
     let (lo, hi) = even.range();
     let (a, b) = (interval.min(), interval.max());
     if a < lo - 1e-12 || b > hi + 1e-12 {
         return Ok(None);
     }
-    let Some(ring) = Ring::new(&even, radius) else { return Ok(None) };
-    let Some(points) = lines.first().and_then(|l| ring.along(&even, l)) else { return Ok(None) };
-    let nurb = NurbCurve::new(points.into_iter().map(|c| cpoint(c, true)).collect(), DEG, ring.knots.clone())?;
+    let Some(ring) = Ring::new(&even, radius) else {
+        return Ok(None);
+    };
+    let Some(points) = lines.first().and_then(|l| ring.along(&even, l)) else {
+        return Ok(None);
+    };
+    let nurb = NurbCurve::new(
+        points.into_iter().map(|c| cpoint(c, true)).collect(),
+        DEG,
+        ring.knots.clone(),
+    )?;
     let made = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)));
     for i in 0..=16 {
         let t = a + (b - a) * f64::from(i) / 16.0;
-        if (curve.evaluate_point(k, t)? - made.evaluate_point(k, even.even_of(t))?).length() > 5.0 * MISS {
+        if (curve.evaluate_point(k, t)? - made.evaluate_point(k, even.even_of(t))?).length()
+            > 5.0 * MISS
+        {
             return Ok(None);
         }
     }
-    let snap = |t: f64, s: f64| if (t - lo).abs() < 1e-12 { lo } else if (t - hi).abs() < 1e-12 { hi } else { s };
+    let snap = |t: f64, s: f64| {
+        if (t - lo).abs() < 1e-12 {
+            lo
+        } else if (t - hi).abs() < 1e-12 {
+            hi
+        } else {
+            s
+        }
+    };
     let interval = Extent1d::from_min_max(snap(a, even.even_of(a)), snap(b, even.even_of(b)));
-    Ok(Some(SmoothEdge { curve: made, even, interval, knots: ring.knots }))
+    Ok(Some(SmoothEdge {
+        curve: made,
+        even,
+        interval,
+        knots: ring.knots,
+    }))
 }
 
 /// The trim that runs over `edge`'s interval where `trim` ran, on `face`'s smoothed parameters.
-fn smooth_trim(k: &Kernel, trim: &Curve, face: Option<&SmoothFace>, edge: Option<&SmoothEdge>, interval: Extent1d, joints: &[f64], size: [f64; 2]) -> Result<Option<Curve>> {
-    let (a, b) = edge.map_or((interval.min(), interval.max()), |e| (e.interval.min(), e.interval.max()));
+fn smooth_trim(
+    k: &Kernel,
+    trim: &Curve,
+    face: Option<&SmoothFace>,
+    edge: Option<&SmoothEdge>,
+    interval: Extent1d,
+    joints: &[f64],
+    size: [f64; 2],
+) -> Result<Option<Curve>> {
+    let (a, b) = edge.map_or((interval.min(), interval.max()), |e| {
+        (e.interval.min(), e.interval.max())
+    });
     let at = |s: f64| -> Result<[f64; 2]> {
-        let t = edge.map_or(s, |e| e.even.own_of(s)).clamp(interval.min(), interval.max());
+        let t = edge
+            .map_or(s, |e| e.even.own_of(s))
+            .clamp(interval.min(), interval.max());
         let p = trim.evaluate_point(k, t)?;
-        let even = |e: Option<&Even>, x: f64| e.map_or(x, |e| {
-            let (lo, hi) = e.range();
-            e.even_of(x.clamp(lo, hi))
-        });
-        Ok([even(face.and_then(|f| f.u.as_ref()), p.x), even(face.and_then(|f| f.v.as_ref()), p.y)])
+        let even = |e: Option<&Even>, x: f64| {
+            e.map_or(x, |e| {
+                let (lo, hi) = e.range();
+                e.even_of(x.clamp(lo, hi))
+            })
+        };
+        Ok([
+            even(face.and_then(|f| f.u.as_ref()), p.x),
+            even(face.and_then(|f| f.v.as_ref()), p.y),
+        ])
     };
     let make = |deg: usize, knots: Vec<f64>| -> Result<Option<Curve>> {
         let n = knots.len() - deg - 1;
         let (mut rows, mut want) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for i in 0..n {
-            let t = knots.get(i + 1..=i + deg).map_or(a, |w| w.iter().sum::<f64>() / deg as f64).clamp(a, b);
+            let t = knots
+                .get(i + 1..=i + deg)
+                .map_or(a, |w| w.iter().sum::<f64>() / deg as f64)
+                .clamp(a, b);
             rows.push(basis_row(&knots, deg, t, n));
             want.push(at(t)?.to_vec());
         }
-        let Some(x) = solve_dense_rows(rows, want) else { return Ok(None) };
-        let points = x.iter().filter_map(|r| Some(CPoint::new(*r.first()?, *r.get(1)?, 0.0, NOW))).collect();
-        let made = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(NurbCurve::new(points, deg, knots)?, 2, false)));
+        let Some(x) = solve_dense_rows(rows, want) else {
+            return Ok(None);
+        };
+        let points = x
+            .iter()
+            .filter_map(|r| Some(CPoint::new(*r.first()?, *r.get(1)?, 0.0, NOW)))
+            .collect();
+        let made = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(
+            NurbCurve::new(points, deg, knots)?,
+            2,
+            false,
+        )));
         for i in 0..=200 {
             let s = a + (b - a) * f64::from(i) / 200.0;
             let (p, q) = (at(s)?, made.evaluate_point(k, s)?);
-            if (p[0] - q.x).abs() > TRIM_MISS * size[0] || (p[1] - q.y).abs() > TRIM_MISS * size[1] {
+            if (p[0] - q.x).abs() > TRIM_MISS * size[0] || (p[1] - q.y).abs() > TRIM_MISS * size[1]
+            {
                 return Ok(None);
             }
         }
@@ -393,7 +527,12 @@ fn smooth_trim(k: &Kernel, trim: &Curve, face: Option<&SmoothFace>, edge: Option
     }
     let gap = 1e-6 * (b - a);
     if let Some(e) = edge {
-        let inner: Vec<f64> = e.knots.iter().copied().filter(|&t| t > a + gap && t < b - gap).collect();
+        let inner: Vec<f64> = e
+            .knots
+            .iter()
+            .copied()
+            .filter(|&t| t > a + gap && t < b - gap)
+            .collect();
         if let Some(c) = make(DEG, clamped(DEG, &inner))? {
             return Ok(Some(c));
         }
@@ -401,7 +540,12 @@ fn smooth_trim(k: &Kernel, trim: &Curve, face: Option<&SmoothFace>, edge: Option
     // An edge kept as its own arcs beside a smoothed face: its trim is C¹ at their joints.
     let mut ends = vec![a];
     if edge.is_none() {
-        ends.extend(joints.iter().copied().filter(|&t| t > a + gap && t < b - gap));
+        ends.extend(
+            joints
+                .iter()
+                .copied()
+                .filter(|&t| t > a + gap && t < b - gap),
+        );
     }
     ends.push(b);
     for spans in [8, 32, 128] {
@@ -423,15 +567,25 @@ fn smooth_trim(k: &Kernel, trim: &Curve, face: Option<&SmoothFace>, edge: Option
 
 /// Where the arcs of a circular edge meet, in its own parameter.
 fn joints(curve: Option<&Curve>) -> Vec<f64> {
-    let Some(Ok(n)) = curve.and_then(|c| c.b_spline_base()).map(NurbsCurve::of) else { return Vec::new() };
-    let line = [n.pw.chunks_exact(4).filter_map(|c| <[f64; 4]>::try_from(c).ok()).collect()];
-    arcs_of(&n.u, n.p, &line).map_or_else(Vec::new, |(e, _)| e.arcs.iter().skip(1).map(|a| a.lo).collect())
+    let Some(Ok(n)) = curve.and_then(|c| c.b_spline_base()).map(NurbsCurve::of) else {
+        return Vec::new();
+    };
+    let line = [n
+        .pw
+        .chunks_exact(4)
+        .filter_map(|c| <[f64; 4]>::try_from(c).ok())
+        .collect()];
+    arcs_of(&n.u, n.p, &line).map_or_else(Vec::new, |(e, _)| {
+        e.arcs.iter().skip(1).map(|a| a.lo).collect()
+    })
 }
 
 fn uses(b: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, EdgeId)>> {
     let mut out = Vec::new();
     for l in crate::topology::face::p2::loops(b, f, false, None)? {
-        let Some(lu) = b.loop_(l)?.loopuse else { continue };
+        let Some(lu) = b.loop_(l)?.loopuse else {
+            continue;
+        };
         for eu in crate::topology::loopuse::edgeuses(b, lu, None, None)? {
             if let Some(e) = b.edgeuse(eu)?.edge {
                 out.push((eu, e));
@@ -443,7 +597,12 @@ fn uses(b: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, EdgeId)>> {
 
 /// Smooths the round ones of `faces` and the circular ones of `edges` in place, the trims of
 /// every face they bound with them. What cannot be taken along stays as it was. The faces changed.
-pub(crate) fn smooth_rounds(k: &mut Kernel, b: &mut Brep, faces: &BTreeSet<FaceId>, edges: &BTreeSet<EdgeId>) -> Result<BTreeSet<FaceId>> {
+pub(crate) fn smooth_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &BTreeSet<FaceId>,
+    edges: &BTreeSet<EdgeId>,
+) -> Result<BTreeSet<FaceId>> {
     let mut round: BTreeMap<FaceId, SmoothFace> = BTreeMap::new();
     for &f in faces {
         if let Some(s) = b.face(f)?.surface.as_ref() {
@@ -455,7 +614,9 @@ pub(crate) fn smooth_rounds(k: &mut Kernel, b: &mut Brep, faces: &BTreeSet<FaceI
     let mut circles: BTreeMap<EdgeId, SmoothEdge> = BTreeMap::new();
     let mut bounded: BTreeSet<FaceId> = round.keys().copied().collect();
     for &e in edges {
-        let Some(c) = topo_edge::curve(b, e)? else { continue };
+        let Some(c) = topo_edge::curve(b, e)? else {
+            continue;
+        };
         if let Some(s) = smooth_curve(k, c, topo_edge::interval(b, e)?)? {
             circles.insert(e, s);
             bounded.extend(topo_edge::faces(b, e, None)?);
@@ -468,17 +629,30 @@ pub(crate) fn smooth_rounds(k: &mut Kernel, b: &mut Brep, faces: &BTreeSet<FaceI
         let mut failed = None;
         'faces: for &f in &bounded {
             let face = round.get(&f);
-            let Some(surface) = b.face(f)?.surface.as_ref() else { continue };
+            let Some(surface) = b.face(f)?.surface.as_ref() else {
+                continue;
+            };
             let dom = surface.natural_uv_domain_with_nurb(k)?;
             let span = |x: f64| if x.is_finite() && x > 0.0 { x } else { 1.0 };
-            let size = [span(dom.u_max() - dom.u_min()), span(dom.v_max() - dom.v_min())];
+            let size = [
+                span(dom.u_max() - dom.u_min()),
+                span(dom.v_max() - dom.v_min()),
+            ];
             for (eu, e) in uses(b, f)? {
                 let edge = circles.get(&e);
                 if face.is_none() && edge.is_none() {
                     continue;
                 }
                 let made = match eu1::uv_trim_curve(b, eu)? {
-                    (Some(c), _) => smooth_trim(k, c, face, edge, topo_edge::interval(b, e)?, &joints(topo_edge::curve(b, e)?), size)?,
+                    (Some(c), _) => smooth_trim(
+                        k,
+                        c,
+                        face,
+                        edge,
+                        topo_edge::interval(b, e)?,
+                        &joints(topo_edge::curve(b, e)?),
+                        size,
+                    )?,
                     _ => None,
                 };
                 let Some(c) = made else {
@@ -517,4 +691,3 @@ pub(crate) fn smooth_rounds(k: &mut Kernel, b: &mut Brep, faces: &BTreeSet<FaceI
     )?;
     Ok(changed)
 }
-
