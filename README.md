@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **This is an experimental fork, not the official SolidCraft.** It holds work-in-progress deform tools (Bend, Twist, Taper) for testing and discussion. For the app, releases and support, use the official project: https://github.com/tangency-labs/solidcraft
+
 <p align="center">
   <img src="assets/icons/app/linux/exports/hicolor/256x256/apps/io.tangencylabs.solidcraft.png" width="96" height="96" alt="SolidCraft" />
 </p>
