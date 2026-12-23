@@ -318,15 +318,15 @@ impl BendMap {
     /// - none: the bend unchanged;
     /// - one: it bends from the limit towards the line that stays put and on past it, and the
     ///   part beyond the limit, further from that line, runs on straight;
-    /// - two: it bends between them. When both lie on one side of the line that stays put,
-    ///   the straight part that holds that line stays put instead, so the bend starts at the
-    ///   nearer limit (its axis moves along the part with it).
+    /// - two: it bends between them, which must hold the line that stays put (or have it at
+    ///   one end), so the bend always sits on the axis it was given.
     ///
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] for more than two limits, a non-finite one, a plane not
     /// square to the part's direction or a line not in such a plane (to rounding,
-    /// [`PARALLEL_TO_ROUNDING`]), a single limit on the line that stays put, or two at one place.
+    /// [`PARALLEL_TO_ROUNDING`]), a single limit on the line that stays put, two at one place,
+    /// or two both on one side of the line that stays put.
     pub fn limited(self, limits: &[Limit]) -> Result<Self> {
         if limits.len() > 2 {
             return Err(SolidError::invalid_input(
@@ -382,17 +382,17 @@ impl BendMap {
         }
         let reach = places.iter().fold(self.radius, |m, s| m.max(s.abs()));
         let floor = 1e-9 * (1.0 + reach);
-        let (shift, start, end) = match places[..] {
+        let (start, end) = match places[..] {
             [] => return Ok(self),
             [s] if s.abs() <= floor => {
                 return Err(SolidError::invalid_input(
                     OP,
-                    "a single limit on the line the bend leaves in place gives it no side to \
-                     bend: move the limit, or give a second one",
+                    "a single limit through the bend axis doesn't say which side bends: add a \
+                     second limit on the side that should bend (its end face will do)",
                 ));
             }
-            [s] if s < 0.0 => (0.0, Some(s), None),
-            [s] => (0.0, None, Some(s)),
+            [s] if s < 0.0 => (Some(s), None),
+            [s] => (None, Some(s)),
             [a, b] => {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 if hi - lo <= floor {
@@ -402,23 +402,18 @@ impl BendMap {
                          bend between them",
                     ));
                 }
-                let shift = if hi < 0.0 {
-                    hi
-                } else if lo > 0.0 {
-                    lo
-                } else {
-                    0.0
-                };
-                (shift, Some(lo - shift), Some(hi - shift))
+                if hi < -floor || lo > floor {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "both limits are on the same side of the bend axis: the axis must lie \
+                         between them. Move a limit or the axis, or remove one limit",
+                    ));
+                }
+                (Some(lo.min(0.0)), Some(hi.max(0.0)))
             }
             _ => return Err(SolidError::invalid_input(OP, "too many limits")),
         };
-        Ok(Self {
-            origin: combine(&[(1.0, self.origin), (shift, t)]),
-            start,
-            end,
-            ..self
-        })
+        Ok(Self { start, end, ..self })
     }
 
     /// Where a limited bend starts and ends along the part (`s`; `None` where it is open).
@@ -2214,9 +2209,8 @@ mod tests {
         }
     }
 
-    /// A single limit bends from it towards the line that stays put and on past it; two on one
-    /// side of that line keep the straight part that holds it in place, and the bend starts at
-    /// the nearer one.
+    /// A single limit bends from it towards the line that stays put and on past it; two bend
+    /// between them only when that line lies between them or at one of them.
     #[test]
     fn a_limited_bend_takes_its_side_from_the_line_that_stays_put() {
         let k = Kernel::default();
@@ -2232,43 +2226,34 @@ mod tests {
             (None, Some(6.0))
         );
         assert_eq!(base.limited(&[]).unwrap(), base);
-        // Two at s = 3 and 9: the part below 3 stays put, and 9 - 3 bends from there.
-        let m = base.limited(&[point(9.0), point(3.0)]).unwrap();
+        // One limit at the line that stays put and one past it: the bend runs from that line.
+        let m = base.limited(&[point(6.0), point(0.0)]).unwrap();
         assert_eq!(m.span(), (Some(0.0), Some(6.0)));
-        for p in [[1.0, 0.5, 0.0], [-4.0, -1.0, 2.0], [3.0, 0.0, 0.0]] {
+        for p in [[-1.0, 0.5, 0.0], [-4.0, -1.0, 2.0], [0.0, 0.0, 0.0]] {
             assert!(close(
                 m.map_point(&k, Point3::new(p[0], p[1], p[2])).unwrap(),
                 p,
                 1e-12
             ));
         }
-        // 2 past the start, at depth 0: on the circle about (3, R).
+        // 2 along, at depth 0: on the circle about the axis it was given, (0, R).
         let phi: f64 = 0.2;
-        let want = [3.0 + r * det::sin(phi), r - r * det::cos(phi), 0.0];
+        let want = [r * det::sin(phi), r - r * det::cos(phi), 0.0];
         assert!(close(
-            m.map_point(&k, Point3::new(5.0, 0.0, 0.0)).unwrap(),
+            m.map_point(&k, Point3::new(2.0, 0.0, 0.0)).unwrap(),
             want,
             1e-12
         ));
-        // And mirrored: two at -3 and -9 keep the part above -3.
-        let m = base.limited(&[point(-9.0), point(-3.0)]).unwrap();
-        assert_eq!(m.span(), (Some(-6.0), Some(0.0)));
-        assert!(close(
-            m.map_point(&k, Point3::new(-1.0, 0.3, 0.0)).unwrap(),
-            [-1.0, 0.3, 0.0],
-            1e-12
-        ));
-        let want = [-3.0 - r * det::sin(phi), r - r * det::cos(phi), 0.0];
-        assert!(close(
-            m.map_point(&k, Point3::new(-5.0, 0.0, 0.0)).unwrap(),
-            want,
-            1e-12
-        ));
+        // Both on one side, either side: refused, so the bend never leaves its axis.
+        for (a, b) in [(3.0, 9.0), (-9.0, -3.0)] {
+            let e = base.limited(&[point(a), point(b)]).unwrap_err();
+            assert!(e.to_string().contains("same side of the bend axis"), "{e}");
+        }
     }
 
     /// A limit must be square to the part's direction: a plane whose normal runs along it, a
     /// line across it, or any point. At most two, not one on the line that stays put, not two at
-    /// one place, and finite.
+    /// one place or both on one side of that line, and finite.
     #[test]
     fn a_limited_bend_refuses_bad_limits() {
         let base = BendMap::new([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 10.0).unwrap();
@@ -2298,6 +2283,7 @@ mod tests {
             vec![point(0.0)],
             vec![point(2.0), point(2.0)],
             vec![point(-1.0), point(1.0), point(2.0)],
+            vec![point(1.0), point(2.0)],
             vec![point(f64::NAN)],
         ] {
             assert!(base.limited(&bad).is_err(), "{bad:?}");

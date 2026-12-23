@@ -4537,7 +4537,7 @@ pub enum FeatureKind {
     /// part: each a planar face or plane, a line or a point, setting the plane square to the
     /// part's direction through it. Past a limit the part runs on straight, tangent to the bend.
     /// One limit bends from it towards the line that stays put and on past it; two bend between
-    /// them, and when both lie on one side of that line the straight part holding it stays put.
+    /// them, and must have the bend axis between them (or level with one of them).
     /// Faces crossing a limit's plane are split there.
     BendBody {
         bodies: Vec<BodyName>,
