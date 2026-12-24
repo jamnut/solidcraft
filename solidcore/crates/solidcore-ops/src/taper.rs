@@ -7,7 +7,7 @@
 //! [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
-use solidcore::deform::{deform_brep_naming, DeformOptions, TaperMap};
+use solidcore::deform::{deform_brep_naming, rigid_carry, DeformOptions, TaperMap};
 pub use solidcore::deform::{Continuity, Law};
 use solidcore_record::brep::Brep as Record;
 use solidcore_record::brep::Surface as RecordSurface;
@@ -111,6 +111,41 @@ fn end_tools(target: &Record, map: &TaperMap) -> Result<Vec<Tool>> {
         })
         .collect();
     Ok(tools)
+}
+
+/// The rigid motion (a row-vector 4×4 matrix, `out = [x y z 1] · m`) that carries a body
+/// through this taper without deforming it: the body is moved and turned as the taper moves
+/// and turns space at `anchor`, and keeps its shape and size (the taper's scaling is left out).
+/// With `normal` (a seat face's outward normal at the anchor) the body is turned to stay
+/// seated on the tapered surface ([`solidcore::deform::rigid_carry`]).
+///
+/// # Errors
+///
+/// [`Error::Argument`] for invalid options; the kernel's refusal of the anchor (not finite, a
+/// normal with no length, a point where the taper squashes space flat).
+pub fn taper_carry(
+    options: &TaperOptions,
+    anchor: [f64; 3],
+    normal: Option<[f64; 3]>,
+) -> Result<[[f64; 4]; 4]> {
+    let map = TaperMap::with_law(
+        options.origin,
+        options.axis,
+        options.direction,
+        options.length,
+        options.scale,
+        options.profile.clone(),
+    )
+    .map_err(status)?;
+    crate::session::run("taper::carry", |k| {
+        rigid_carry(
+            &map,
+            k,
+            solidcore::math::Point3::new(anchor[0], anchor[1], anchor[2]),
+            normal,
+        )
+        .map(|t| t.m)
+    })
 }
 
 #[cfg(test)]

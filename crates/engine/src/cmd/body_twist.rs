@@ -24,7 +24,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.twist", "Twist Bo
     .contract(&CONTRACT)
     .output(output_schema_for::<FeatureResult>)
     .params(
-        "bodies: [body names]; axis: X|Y|Z, a construction axis, {origin?, dir}, {sketch, curve} (a line of a sketch) or {edge: [x,y,z]} (the twist axis, a line); start?: length or expr (where the twist starts, along the axis from its origin; default 0); length: length or expr (how far along the axis it runs); angle: angle or expr (the end's turn, right-handed about the axis; past the end the body turns rigidly by it); tolerance?: length or expr (default 0.005 mm); start_continuity?, end_continuity?: g0|g1|g2 (how smoothly the twist starts and ends: g0 position, an even twist, the default; g1 tangent; g2 curvature); formula?: an expression in u, 0 at the start to 1 at the end, giving the share of `angle` turned there (`u` is the even twist, `(2*u - 1)^3` a cuff); smooth functions only (sin, cos, tan, exp, ln, log, sqrt, sinh, cosh, tanh, atan, asinh, pow, ^); it sets the continuity aside",
+        "bodies: [body names]; axis: X|Y|Z, a construction axis, {origin?, dir}, {sketch, curve} (a line of a sketch) or {edge: [x,y,z]} (the twist axis, a line); start?: length or expr (where the twist starts, along the axis from its origin; default 0); length: length or expr (how far along the axis it runs); angle: angle or expr (the end's turn, right-handed about the axis; past the end the body turns rigidly by it); tolerance?: length or expr (default 0.005 mm); start_continuity?, end_continuity?: g0|g1|g2 (how smoothly the twist starts and ends: g0 position, an even twist, the default; g1 tangent; g2 curvature); formula?: an expression in u, 0 at the start to 1 at the end, giving the share of `angle` turned there (`u` is the even twist, `(2*u - 1)^3` a cuff); smooth functions only (sin, cos, tan, exp, ln, log, sqrt, sinh, cosh, tanh, atan, asinh, pow, ^); it sets the continuity aside; rigid?: [body name | {body, anchor?}] (bodies carried along without being deformed: moved and turned as the deformation moves and turns space at the anchor, a frame as solid.align's from_frame takes one, default the body's centre of mass; never also in bodies)",
     )];
 
 fn twist_body(s: &mut Session, p: &Value) -> Result<Value> {
@@ -77,8 +77,9 @@ fn twist_body(s: &mut Session, p: &Value) -> Result<Value> {
         .ok()
         .zip(solidcraft_doc::expr::eval_with(&angle, &|n| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(n.into()))).ok())
         .and_then(|(law, a)| a.to_kind(Kind::Angle).ok().map(|a| twist_report(&law, a)));
+    let rigid = super::features_more::rigid_param(s, p, cmd, &bodies)?;
     let bodies = bodies.into_iter().map(BodyName::from).collect();
-    let mut out = add_feature(s, p, FeatureKind::TwistBody { bodies, axis, start, length, angle, tolerance, continuity, formula })?;
+    let mut out = add_feature(s, p, FeatureKind::TwistBody { bodies, axis, start, length, angle, tolerance, continuity, formula, rigid })?;
     if let (Some(note), Some(o)) = (note, out.as_object_mut())
         && o.get("note").is_none_or(Value::is_null)
     {
@@ -145,6 +146,79 @@ mod tests {
         assert!((v - 960.0).abs() < 960.0 * 1e-5, "volume {v}");
         let r = 2.0 * 2.0_f64.sqrt();
         assert!((hi[0] - r).abs() < 1e-3 && (lo[2] + 30.0).abs() < 1e-9 && (hi[2] - 30.0).abs() < 1e-9, "{lo:?} {hi:?}");
+    }
+
+    /// The body's centre of mass.
+    fn centre(s: &Session, body: &str) -> [f64; 3] {
+        let c = solidcraft_kernel::measure_mass(&s.model.state().body(body).unwrap().body).unwrap().centroid;
+        [c.x, c.y, c.z]
+    }
+
+    /// How far `p` is from `body`'s surface.
+    fn gap(s: &mut Session, body: &str, p: [f64; 3]) -> f64 {
+        let r = run(s, "inspect.distance_to_body", json!({"body": body, "points": [p]}));
+        r["results"][0]["distance_mm"].as_f64().unwrap_or_else(|| panic!("{r}"))
+    }
+
+    /// Rigid: a round boss standing on a 40 x 10 x 2 plate rides a quarter twist of the plate
+    /// about its middle line (y = 0, z = 1, along x) without being twisted. Anchored at the
+    /// circle of its foot, (30, 0, 2), it lands where the twist takes that point, 30/40 of a
+    /// quarter turn round (67.5°), on the twisted plate, and stands out from it; its volume is
+    /// exactly what it was. Unanchored, its centre of mass, (30, 0, 3.5), goes exactly where the
+    /// twist takes it.
+    #[test]
+    fn body_twist_carries_a_rigid_boss_on_its_plate() {
+        let build = |rigid: Value| {
+            let mut s = Session::new(solidcraft_doc::Document::new("test"));
+            run(&mut s, "solid.box", json!({"corner": [0, -5, 0], "length": 40, "width": 10, "height": 2, "body_name": "Plate"}));
+            run(&mut s, "solid.cylinder", json!({"base": [30, 0, 2], "radius": 2, "height": 3, "body_name": "Boss"}));
+            let v0 = measure(&s, "Boss").0;
+            let twist = json!({"bodies": ["Plate"], "axis": {"origin": [0, 0, 1], "dir": [1, 0, 0]}, "length": 40, "angle": 90, "rigid": rigid});
+            run(&mut s, "body.twist", twist);
+            (s, v0)
+        };
+        let t = 67.5 * std::f64::consts::PI / 180.0;
+        let (sin, cos) = cad_geom::det::sin_cos(t);
+
+        let (mut s, v0) = build(json!([{"body": "Boss", "anchor": {"circle": [32, 0, 2]}}]));
+        assert!((measure(&s, "Boss").0 - v0).abs() < v0 * 1e-9, "the boss keeps its volume");
+        let foot = [30.0, -sin, 1.0 + cos];
+        let on_boss = gap(&mut s, "Boss", foot);
+        let on_plate = gap(&mut s, "Plate", foot);
+        assert!(on_boss.abs() < 1e-6, "the foot is on the boss: {on_boss}");
+        assert!(on_plate.abs() < 1e-3, "the foot is on the twisted plate: {on_plate}");
+        // It stands out from the plate: its middle is 1.5 out along the plate's turned normal (the
+        // twist leans the surface a little along x, by its rate there).
+        let c = centre(&s, "Boss");
+        assert!((c[1] - (foot[1] - 1.5 * sin)).abs() < 0.01 && (c[2] - (foot[2] + 1.5 * cos)).abs() < 0.01, "{c:?}");
+        assert!((c[0] - 30.0).abs() < 0.1, "{c:?}");
+
+        let (s, v0) = build(json!(["Boss"]));
+        assert!((measure(&s, "Boss").0 - v0).abs() < v0 * 1e-9);
+        let c = centre(&s, "Boss");
+        let want = [30.0, -2.5 * sin, 1.0 + 2.5 * cos];
+        assert!((0..3).all(|i| (c[i] - want[i]).abs() < 1e-6), "{c:?} vs {want:?}");
+    }
+
+    /// A rigid body must be a body, listed once, and not deformed too; its anchor must be a frame.
+    #[test]
+    fn body_twist_refuses_bad_rigid_bodies() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [0, -5, 0], "length": 40, "width": 10, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 0, 2], "radius": 2, "height": 3, "body_name": "Boss"}));
+        for rigid in [
+            json!(["Plate"]),
+            json!(["Nope"]),
+            json!(["Boss", "Boss"]),
+            json!([{"anchor": {"circle": [32, 0, 2]}}]),
+            json!([{"body": "Boss", "anchor": 3}]),
+            json!([{"body": "Boss", "at": [0, 0, 0]}]),
+            json!("Boss"),
+        ] {
+            let p = json!({"bodies": ["Plate"], "axis": "X", "length": 40, "angle": 90, "rigid": rigid});
+            assert!(s.execute("body.twist", &p).is_err(), "accepted {rigid}");
+        }
+        assert_eq!(s.doc.features.len(), 2, "nothing was added");
     }
 
     #[test]

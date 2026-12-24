@@ -1573,7 +1573,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::BendBody { bodies, axis, neutral, first_limit, second_limit, tolerance } => {
+        FeatureKind::BendBody { bodies, axis, neutral, first_limit, second_limit, tolerance, rigid } => {
             let tol = val(vals, tolerance, Kind::Length)?;
             if !(tol.is_finite() && tol > 0.0) {
                 return Err(DocError::Invalid("Bend: the tolerance must be above zero".into()));
@@ -1589,17 +1589,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (axis_origin, axis_dir, neutral) = bend_axis_and_neutral(doc, vals, st, f.component, axis, neutral)?;
             let limits = bend_limits(doc, vals, st, f.component, [first_limit, second_limit].into_iter().flatten())?;
             let comp_world = doc.component_transform(f.component);
-            for name in bodies {
-                let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
-                let Some(mb) = st.bodies.get(i).cloned() else {
-                    return Err(DocError::Invalid("body".into()));
-                };
-                // The axis and the neutral plane in the body's own frame.
-                let m = doc.component_transform(doc.model_body_component(&mb));
-                let body_world = doc.model_body_offset(&mb).map(|o| crate::mat_mul(&m, o)).unwrap_or(m);
-                let inv = crate::mat_inverse(&body_world).ok_or_else(|| DocError::Invalid("Bend: the body's placement cannot be inverted".into()))?;
-                let to_body_point = |p: Vec3| crate::apply_point(&inv, crate::apply_point(&comp_world, p));
-                let to_body_vec = |v: Vec3| crate::apply_vector(&inv, crate::apply_vector(&comp_world, v));
+            // The bend's options in a body's own frame, from the maps of a point and a direction
+            // out of this feature's component frame into it.
+            let bend_options = |to_body_point: &dyn Fn(Vec3) -> Vec3,
+                                to_body_vec: &dyn Fn(Vec3) -> Vec3|
+             -> Result<kernel::services::bend::BendOptions> {
                 let (ao, ad) = (to_body_point(axis_origin), to_body_vec(axis_dir));
                 let (no, nv) = (to_body_point(neutral.0), to_body_vec(neutral.1));
                 let surface = if neutral.2 {
@@ -1620,6 +1614,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         BendLimitAt::Point(p) => kernel::services::bend::Limit::Point { at: arr(to_body_point(p)) },
                     })
                     .collect();
+                Ok(opts)
+            };
+            carry_rigid(doc, st, f, rigid, bodies, "Bend", bend_options, kernel::bend_carry)?;
+            for name in bodies {
+                let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                let Some(mb) = st.bodies.get(i).cloned() else {
+                    return Err(DocError::Invalid("body".into()));
+                };
+                // The axis and the neutral plane in the body's own frame.
+                let m = doc.component_transform(doc.model_body_component(&mb));
+                let body_world = doc.model_body_offset(&mb).map(|o| crate::mat_mul(&m, o)).unwrap_or(m);
+                let inv = crate::mat_inverse(&body_world).ok_or_else(|| DocError::Invalid("Bend: the body's placement cannot be inverted".into()))?;
+                let to_body_point = |p: Vec3| crate::apply_point(&inv, crate::apply_point(&comp_world, p));
+                let to_body_vec = |v: Vec3| crate::apply_vector(&inv, crate::apply_vector(&comp_world, v));
+                let opts = bend_options(&to_body_point, &to_body_vec)?;
                 let bent = kernel::bend_body(&mb.body, &opts)?;
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(crate::lineage::Traced::step(bent, &[&mb.traced()]));
@@ -1627,7 +1636,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::TwistBody { bodies, axis, start, length, angle, tolerance, continuity, formula } => {
+        FeatureKind::TwistBody { bodies, axis, start, length, angle, tolerance, continuity, formula, rigid } => {
             let start = val(vals, start, Kind::Length)?;
             let len = val(vals, length, Kind::Length)?;
             let ang = val(vals, angle, Kind::Angle)?;
@@ -1652,6 +1661,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (axis_origin, axis_dir) = deform_axis_line(doc, vals, f, st, axis, "Twist")?;
             let first = axis_origin + axis_dir * start;
             let comp_world = doc.component_transform(f.component);
+            let twist_options =
+                |to_body_point: &dyn Fn(Vec3) -> Vec3, to_body_vec: &dyn Fn(Vec3) -> Vec3| -> Result<kernel::services::twist::TwistOptions> {
+                    let (o, a) = (to_body_point(first), to_body_vec(axis_dir));
+                    Ok(kernel::services::twist::TwistOptions {
+                        origin: [o.x, o.y, o.z],
+                        axis: [a.x, a.y, a.z],
+                        length: len,
+                        angle: ang,
+                        profile: profile.clone(),
+                        tolerance: tol,
+                    })
+                };
+            carry_rigid(doc, st, f, rigid, bodies, "Twist", twist_options, kernel::twist_carry)?;
             for name in bodies {
                 let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let Some(mb) = st.bodies.get(i).cloned() else {
@@ -1679,7 +1701,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::TaperBody { bodies, axis, start, length, scale, tolerance, direction, continuity, formula } => {
+        FeatureKind::TaperBody { bodies, axis, start, length, scale, tolerance, direction, continuity, formula, rigid } => {
             let start = val(vals, start, Kind::Length)?;
             let len = val(vals, length, Kind::Length)?;
             let scale = val(vals, scale, Kind::Unitless)?;
@@ -1708,6 +1730,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let first = axis_origin + axis_dir * start;
             let comp_world = doc.component_transform(f.component);
+            let taper_options =
+                |to_body_point: &dyn Fn(Vec3) -> Vec3, to_body_vec: &dyn Fn(Vec3) -> Vec3| -> Result<kernel::services::taper::TaperOptions> {
+                    let (o, a) = (to_body_point(first), to_body_vec(axis_dir));
+                    Ok(kernel::services::taper::TaperOptions {
+                        origin: [o.x, o.y, o.z],
+                        axis: [a.x, a.y, a.z],
+                        direction: across.map(to_body_vec).map(|d| [d.x, d.y, d.z]),
+                        length: len,
+                        scale,
+                        profile: profile.clone(),
+                        tolerance: tol,
+                    })
+                };
+            carry_rigid(doc, st, f, rigid, bodies, "Taper", taper_options, kernel::taper_carry)?;
             for name in bodies {
                 let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let Some(mb) = st.bodies.get(i).cloned() else {
@@ -3725,6 +3761,67 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
         ),
         _ => None,
     }
+}
+
+/// Carries the rigid bodies of a deform feature `f` (`what`, for messages: Bend, Twist, Taper)
+/// along without deforming them ([`crate::RigidBody`]): each is moved and turned as the
+/// deformation moves and turns space at its anchor, and keeps its shape and size. `deformed`
+/// are the feature's deformed bodies, which a rigid body may not be one of. `options` builds the
+/// deformation's options in a body's own frame from the maps of a point and of a direction out
+/// of `f`'s component frame into it; `carry` is the kernel's rigid motion for those options (a
+/// row-vector matrix in the body's frame). Anchors are found before anything moves.
+#[allow(clippy::too_many_arguments)]
+fn carry_rigid<O>(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    rigid: &[crate::RigidBody],
+    deformed: &[crate::BodyName],
+    what: &str,
+    options: impl Fn(&dyn Fn(Vec3) -> Vec3, &dyn Fn(Vec3) -> Vec3) -> Result<O>,
+    carry: impl Fn(&O, [f64; 3], Option<[f64; 3]>) -> kernel::Result<crate::Mat>,
+) -> Result<()> {
+    let comp_world = doc.component_transform(f.component);
+    // Where each is followed, in the feature's component frame, before any body moves.
+    let mut anchors = Vec::with_capacity(rigid.len());
+    for r in rigid {
+        if deformed.contains(&r.body) {
+            return Err(DocError::Invalid(format!("{what}: `{}` is both deformed and rigid: list it once", r.body)));
+        }
+        if rigid.iter().filter(|o| o.body == r.body).count() > 1 {
+            return Err(DocError::Invalid(format!("{what}: `{}` is listed as rigid twice", r.body)));
+        }
+        anchors.push(r.anchor.as_ref().map(|a| a.resolve(doc, st)).transpose()?);
+    }
+    for (r, anchor) in rigid.iter().zip(anchors) {
+        let i = st.bodies.iter().position(|b| b.name == r.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", r.body)))?;
+        let Some(mb) = st.bodies.get(i).cloned() else {
+            return Err(DocError::Invalid("body".into()));
+        };
+        // The deformation in the body's own frame, as its deformed bodies get it.
+        let m = doc.component_transform(doc.model_body_component(&mb));
+        let body_world = doc.model_body_offset(&mb).map(|o| crate::mat_mul(&m, o)).unwrap_or(m);
+        let inv = crate::mat_inverse(&body_world).ok_or_else(|| DocError::Invalid(format!("{what}: the body's placement cannot be inverted")))?;
+        let to_body_point = |p: Vec3| crate::apply_point(&inv, crate::apply_point(&comp_world, p));
+        let to_body_vec = |v: Vec3| crate::apply_vector(&inv, crate::apply_vector(&comp_world, v));
+        let opts = options(&to_body_point, &to_body_vec)?;
+        let arr = |v: Vec3| [v.x, v.y, v.z];
+        let (at, normal) = match anchor {
+            Some((o, z)) => (arr(to_body_point(o)), Some(arr(to_body_vec(z)))),
+            // No anchor: the body's centre of mass, already in its own frame.
+            None => {
+                let c = kernel::measure_mass(&mb.body)?.centroid;
+                ([c.x, c.y, c.z], None)
+            }
+        };
+        let motion = carry(&opts, at, normal)?;
+        let moved = kernel::transform_matrix(&mb.body, motion)?;
+        if let Some(slot) = st.bodies.get_mut(i) {
+            // A rigid move keeps each face's identity, as Move and Align do.
+            *slot = mb.remade(crate::lineage::Traced::step(moved, &[&mb.traced()]));
+        }
+    }
+    Ok(())
 }
 
 /// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,

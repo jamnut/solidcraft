@@ -419,6 +419,25 @@ pub fn twist_body(target: &Body, options: &solidcore_ops::twist::TwistOptions) -
     deformed_body(record, history, target)
 }
 
+/// The rigid motion (a row-vector 4×4 matrix) that carries a body through the bend `options`
+/// at `anchor` without deforming it, turned to stay seated on the bent surface when `normal`
+/// is given, through [`solidcore_ops::bend::bend_carry`].
+pub fn bend_carry(options: &solidcore_ops::bend::BendOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    crate::guard("Bend", || solidcore_ops::bend::bend_carry(options, anchor, normal).map_err(|e| KernelError::Failed(format!("Bend: {e}"))))
+}
+
+/// The rigid motion that carries a body through the taper `options` at `anchor` without
+/// deforming it or scaling it, through [`solidcore_ops::taper::taper_carry`].
+pub fn taper_carry(options: &solidcore_ops::taper::TaperOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    crate::guard("Taper", || solidcore_ops::taper::taper_carry(options, anchor, normal).map_err(|e| KernelError::Failed(format!("Taper: {e}"))))
+}
+
+/// The rigid motion that carries a body through the twist `options` at `anchor` without
+/// deforming it, through [`solidcore_ops::twist::twist_carry`].
+pub fn twist_carry(options: &solidcore_ops::twist::TwistOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    crate::guard("Twist", || solidcore_ops::twist::twist_carry(options, anchor, normal).map_err(|e| KernelError::Failed(format!("Twist: {e}"))))
+}
+
 /// `body` with the history `h` over operands of `counts` faces and edges when its order is the
 /// record's, else with none.
 fn with_history(body: Body, same_order: bool, h: History, counts: &[(usize, usize)]) -> Result<Body> {

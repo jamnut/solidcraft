@@ -7,7 +7,7 @@
 //! [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
-use solidcore::deform::{deform_brep_naming, DeformOptions, TwistMap};
+use solidcore::deform::{deform_brep_naming, rigid_carry, DeformOptions, TwistMap};
 pub use solidcore::deform::{Continuity, Law};
 use solidcore_record::brep::Brep as Record;
 use solidcore_record::brep::Surface as RecordSurface;
@@ -107,6 +107,40 @@ fn end_tools(target: &Record, map: &TwistMap) -> Result<Vec<Tool>> {
         })
         .collect();
     Ok(tools)
+}
+
+/// The rigid motion (a row-vector 4×4 matrix, `out = [x y z 1] · m`) that carries a body
+/// through this twist without deforming it: the body is moved and turned as the twist moves
+/// and turns space at `anchor`, and keeps its shape and size. With `normal` (a seat face's
+/// outward normal at the anchor) the body is turned to stay seated on the deformed surface
+/// ([`solidcore::deform::rigid_carry`]).
+///
+/// # Errors
+///
+/// [`Error::Argument`] for invalid options; the kernel's refusal of the anchor (not finite, a
+/// normal with no length, a point where the twist squashes space flat).
+pub fn twist_carry(
+    options: &TwistOptions,
+    anchor: [f64; 3],
+    normal: Option<[f64; 3]>,
+) -> Result<[[f64; 4]; 4]> {
+    let map = TwistMap::with_law(
+        options.origin,
+        options.axis,
+        options.length,
+        options.angle,
+        options.profile.clone(),
+    )
+    .map_err(status)?;
+    crate::session::run("twist::carry", |k| {
+        rigid_carry(
+            &map,
+            k,
+            solidcore::math::Point3::new(anchor[0], anchor[1], anchor[2]),
+            normal,
+        )
+        .map(|t| t.m)
+    })
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@
 
 pub mod bend_map;
 pub mod brep;
+pub mod carry;
 pub mod law;
 pub(crate) mod smooth;
 mod straight;
@@ -34,6 +35,7 @@ pub use bend_map::{
 pub use brep::{
     deform_brep, deform_brep_by_surface, deform_brep_naming, DeformFailure, DeformOptions,
 };
+pub use carry::rigid_carry;
 pub use law::{Continuity, Law};
 pub use surface_map::{
     is_valid_direction, MapMode, ProjectionMode, SurfaceToSurfaceMap, SurfaceToSurfaceOptions,

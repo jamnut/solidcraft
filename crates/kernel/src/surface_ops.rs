@@ -89,6 +89,33 @@ pub fn twist_body(target: &Body, options: &adapter::services::twist::TwistOption
     crate::held_kernel::reran("twist", || adapter::twist_body(target, options))
 }
 
+/// The rigid motion (a row-vector 4×4 matrix, `out = [x y z 1] · m`) that carries a body
+/// through the bend `options` at `anchor` without deforming it: moved and turned as the bend
+/// moves and turns space there, and with `normal` (a seat face's outward normal) turned to stay
+/// seated on the bent surface ([`adapter::bend_carry`]).
+///
+/// # Errors
+/// The kernel's refusal of the options or the anchor.
+pub fn bend_carry(options: &adapter::services::bend::BendOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    adapter::bend_carry(options, anchor, normal)
+}
+
+/// [`bend_carry`] for a taper: the body is moved and turned, never scaled ([`adapter::taper_carry`]).
+///
+/// # Errors
+/// The kernel's refusal of the options or the anchor.
+pub fn taper_carry(options: &adapter::services::taper::TaperOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    adapter::taper_carry(options, anchor, normal)
+}
+
+/// [`bend_carry`] for a twist ([`adapter::twist_carry`]).
+///
+/// # Errors
+/// The kernel's refusal of the options or the anchor.
+pub fn twist_carry(options: &adapter::services::twist::TwistOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    adapter::twist_carry(options, anchor, normal)
+}
+
 /// Morph `target` by mapping `base`'s face `base_face` onto `control`'s face `control_face`
 /// ([`adapter::morph_surface`]).
 ///

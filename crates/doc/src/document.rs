@@ -1438,6 +1438,44 @@ impl AlignFrame {
     }
 }
 
+/// A body a deformation carries along without deforming it (Rigid, on Bend, Twist and Taper
+/// Body): moved and turned as the deformation moves and turns space at its anchor, keeping its
+/// shape and size, so a setting stays true on a bent or twisted part. Read from a body's name
+/// alone, or from `{body, anchor?}`; always saved as the latter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(from = "RigidBodyIn")]
+pub struct RigidBody {
+    /// The body carried along.
+    pub body: BodyName,
+    /// Where on it the deformation is followed: a frame found again from the geometry on every
+    /// evaluation, as an Align's (its origin, and its z as a seat face's outward normal, which
+    /// the body keeps on the deformed surface). None: its centre of mass, turned as the
+    /// deformation turns space there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<AlignFrame>,
+}
+
+/// How a [`RigidBody`] may be written: its name, or `{body, anchor?}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RigidBodyIn {
+    Name(BodyName),
+    Full {
+        body: BodyName,
+        #[serde(default)]
+        anchor: Option<AlignFrame>,
+    },
+}
+
+impl From<RigidBodyIn> for RigidBody {
+    fn from(r: RigidBodyIn) -> Self {
+        match r {
+            RigidBodyIn::Name(body) => RigidBody { body, anchor: None },
+            RigidBodyIn::Full { body, anchor } => RigidBody { body, anchor },
+        }
+    }
+}
+
 /// The side of a fold's line that stays put: left or right of the line as drawn (from its first
 /// point to its second, or along its sketch line), seen from the sheet's surface (the oriented
 /// sheet's outward side). A fold decides it once, when it is made, and keeps it: every rebuild
@@ -4633,6 +4671,10 @@ pub enum FeatureKind {
         second_limit: Option<GeoRef>,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
+        /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rigid: Vec<RigidBody>,
     },
     /// Twist bodies about an axis (`body.twist`): from the point `start` along `axis` from the
     /// axis's own origin, each slice square to the axis turns about it by an angle growing to
@@ -4662,6 +4704,10 @@ pub enum FeatureKind {
         /// the even twist, `(2*u - 1)^3` a cuff. It may read parameters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         formula: Option<String>,
+        /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
+        /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rigid: Vec<RigidBody>,
     },
     /// Taper bodies along an axis (`body.taper`): from the point `start` along `axis` from the
     /// axis's own origin, each slice square to the axis is scaled about it by a factor changing
@@ -4694,6 +4740,10 @@ pub enum FeatureKind {
         /// `scale` made there (`expr::twist_law`). It may read parameters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         formula: Option<String>,
+        /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
+        /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rigid: Vec<RigidBody>,
     },
     /// A surface body trimmed by a plane, a complete bounded sheet (`tool_body`), a face of a
     /// body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet

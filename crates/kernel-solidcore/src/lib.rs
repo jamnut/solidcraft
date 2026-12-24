@@ -891,7 +891,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{bend_body, morph_surface, taper_body, twist_body};
+pub use surfaces::{bend_body, bend_carry, morph_surface, taper_body, taper_carry, twist_body, twist_carry};
 pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_path::RailFit;

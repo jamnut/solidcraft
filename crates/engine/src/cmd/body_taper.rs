@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.taper", "Taper Bo
     .contract(&CONTRACT)
     .output(output_schema_for::<FeatureResult>)
     .params(
-        "bodies: [body names]; axis: X|Y|Z, a construction axis, {origin?, dir}, {sketch, curve} (a line of a sketch) or {edge: [x,y,z]} (the taper axis, a line); start?: length or expr (where the taper starts, along the axis from its origin; default 0); length: length or expr (how far along the axis it runs); scale: number or expr (the end slice's size as a ratio of the start's, above zero; past the end the body stays scaled by it); direction?: an axis as `axis` takes, square to it (a wedge: only that way across the axis is scaled; default both ways); tolerance?: length or expr (default 0.005 mm); start_continuity?, end_continuity?: g0|g1|g2 (how smoothly the taper starts and ends: g0 position, an even taper, the default; g1 tangent; g2 curvature); formula?: an expression in u, 0 at the start to 1 at the end, giving the share of the change from 1 to `scale` made there (`u` is the even taper); smooth functions only (sin, cos, tan, exp, ln, log, sqrt, sinh, cosh, tanh, atan, asinh, pow, ^); it sets the continuity aside",
+        "bodies: [body names]; axis: X|Y|Z, a construction axis, {origin?, dir}, {sketch, curve} (a line of a sketch) or {edge: [x,y,z]} (the taper axis, a line); start?: length or expr (where the taper starts, along the axis from its origin; default 0); length: length or expr (how far along the axis it runs); scale: number or expr (the end slice's size as a ratio of the start's, above zero; past the end the body stays scaled by it); direction?: an axis as `axis` takes, square to it (a wedge: only that way across the axis is scaled; default both ways); tolerance?: length or expr (default 0.005 mm); start_continuity?, end_continuity?: g0|g1|g2 (how smoothly the taper starts and ends: g0 position, an even taper, the default; g1 tangent; g2 curvature); formula?: an expression in u, 0 at the start to 1 at the end, giving the share of the change from 1 to `scale` made there (`u` is the even taper); smooth functions only (sin, cos, tan, exp, ln, log, sqrt, sinh, cosh, tanh, atan, asinh, pow, ^); it sets the continuity aside; rigid?: [body name | {body, anchor?}] (bodies carried along without being deformed: moved and turned as the deformation moves and turns space at the anchor, a frame as solid.align's from_frame takes one, default the body's centre of mass; never also in bodies)",
     )];
 
 /// The axis forms a deform feature takes: not a sketch line without its sketch, nor a sketch axis.
@@ -86,8 +86,9 @@ fn taper_body(s: &mut Session, p: &Value) -> Result<Value> {
         .ok()
         .zip(solidcraft_doc::expr::eval_with(&scale, &|n| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(n.into()))).ok())
         .and_then(|(law, k)| k.to_kind(Kind::Unitless).ok().map(|k| taper_report(&law, k)));
+    let rigid = super::features_more::rigid_param(s, p, cmd, &bodies)?;
     let bodies = bodies.into_iter().map(BodyName::from).collect();
-    let mut out = add_feature(s, p, FeatureKind::TaperBody { bodies, axis, start, length, scale, tolerance, direction, continuity, formula })?;
+    let mut out = add_feature(s, p, FeatureKind::TaperBody { bodies, axis, start, length, scale, tolerance, direction, continuity, formula, rigid })?;
     if let (Some(note), Some(o)) = (note, out.as_object_mut())
         && o.get("note").is_none_or(Value::is_null)
     {
@@ -111,6 +112,30 @@ mod tests {
         (m.volume, [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z], [m.bbox.max.x, m.bbox.max.y, m.bbox.max.z])
     }
 
+    /// Rigid: a round boss on a plate rides a taper of the plate to half size without being
+    /// scaled. The plate (z from -1 to 1) tapers along x from 0 over 40 mm; at x = 30 it is at
+    /// 1 + (0.5 - 1) 30/40 = 0.625 of its size, so the boss's foot, anchored at its circle on the
+    /// top, (30, 0, 1), lands at (30, 0, 0.625) on the tapered top, and the boss keeps its
+    /// volume and its 3 mm height (the top leans only by the taper's slope there).
+    #[test]
+    fn body_taper_carries_a_rigid_boss_without_scaling_it() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [0, -5, -1], "length": 40, "width": 10, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 0, 1], "radius": 2, "height": 3, "body_name": "Boss"}));
+        let v0 = measure(&s, "Boss").0;
+        let taper = json!({"bodies": ["Plate"], "axis": {"origin": [0, 0, 0], "dir": [1, 0, 0]}, "length": 40, "scale": 0.5,
+            "rigid": [{"body": "Boss", "anchor": {"circle": [32, 0, 1]}}]});
+        run(&mut s, "body.taper", taper);
+        let (v, lo, hi) = measure(&s, "Boss");
+        assert!((v - v0).abs() < v0 * 1e-9, "the boss keeps its volume: {v} vs {v0}");
+        assert!(hi[2] - lo[2] > 2.97 && hi[2] - lo[2] < 3.05, "the boss keeps its height: {lo:?} {hi:?}");
+        let foot = [30.0, 0.0, 0.625];
+        for (body, tol) in [("Boss", 1e-6), ("Plate", 1e-3)] {
+            let r = run(&mut s, "inspect.distance_to_body", json!({"body": body, "points": [foot]}));
+            let d = r["results"][0]["distance_mm"].as_f64().unwrap();
+            assert!(d.abs() < tol, "the foot is on {body}: {d}");
+        }
+    }
     /// A 4 x 4 x 30 bar along Z tapered to half size over 10 mm from z = 10: 160 mm³ below the
     /// start, a frustum of 160 (1 + 1/2 + 1/4) / 3 and 40 past the end, whose square is half as
     /// wide. It follows a scale parameter (at 1 the bar is as it was), and undo takes the taper

@@ -21,7 +21,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.bend", "Bend Body
     .contract(&CONTRACT)
     .output(output_schema_for::<FeatureResult>)
     .params(
-        "bodies: [body names]; axis: the bend axis line: X|Y|Z, a construction axis, {origin, dir}, {edge: [x,y,z]} (a straight or round edge), {face: [x,y,z]} (a cylinder, cone or torus) or {curve, sketch} (a circle, arc or line of a sketch; a circle's radius is not used); neutral: the neutral plane, parallel to the axis: XY|XZ|YZ, a construction plane, {origin, normal}, {face: [x,y,z]} or {curve, sketch} (a sketch line: the plane through it along the axis); first_limit?, second_limit?: where the bend stops along the part, each optional and in either order, each square to the way the part runs round the bend: a flat face {face: [x,y,z]} or a plane {plane: XY|name|{origin, normal}}, a line in such a plane ({edge: [x,y,z]}, {sketch, curve} or {axis: name}), or a point it goes through ({vertex|point: [x,y,z]}, {sketch, point} or {construct_point: name}); past a limit the part runs on straight, tangent to the bend. One limit bends from it towards the line the bend leaves in place and on past it; two bend between them and must have the axis between them (or level with one), never both on one side. Default: none, the bend runs all the way; tolerance?: length or expr (default 0.005 mm). The radius is the axis's distance from the neutral plane, and the bend goes towards the axis",
+        "bodies: [body names]; axis: the bend axis line: X|Y|Z, a construction axis, {origin, dir}, {edge: [x,y,z]} (a straight or round edge), {face: [x,y,z]} (a cylinder, cone or torus) or {curve, sketch} (a circle, arc or line of a sketch; a circle's radius is not used); neutral: the neutral plane, parallel to the axis: XY|XZ|YZ, a construction plane, {origin, normal}, {face: [x,y,z]} or {curve, sketch} (a sketch line: the plane through it along the axis); first_limit?, second_limit?: where the bend stops along the part, each optional and in either order, each square to the way the part runs round the bend: a flat face {face: [x,y,z]} or a plane {plane: XY|name|{origin, normal}}, a line in such a plane ({edge: [x,y,z]}, {sketch, curve} or {axis: name}), or a point it goes through ({vertex|point: [x,y,z]}, {sketch, point} or {construct_point: name}); past a limit the part runs on straight, tangent to the bend. One limit bends from it towards the line the bend leaves in place and on past it; two bend between them and must have the axis between them (or level with one), never both on one side. Default: none, the bend runs all the way; tolerance?: length or expr (default 0.005 mm). The radius is the axis's distance from the neutral plane, and the bend goes towards the axis; rigid?: [body name | {body, anchor?}] (bodies carried along without being deformed: moved and turned as the deformation moves and turns space at the anchor, a frame as solid.align's from_frame takes one, default the body's centre of mass; never also in bodies)",
     )];
 
 fn bend_body(s: &mut Session, p: &Value) -> Result<Value> {
@@ -69,8 +69,9 @@ fn bend_body(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (first_limit, second_limit) = (limit("first_limit")?, limit("second_limit")?);
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::from("0.005 mm"));
+    let rigid = super::features_more::rigid_param(s, p, cmd, &bodies)?;
     let bodies = bodies.into_iter().map(BodyName::from).collect();
-    let mut out = add_feature(s, p, FeatureKind::BendBody { bodies, axis, neutral: Some(neutral), first_limit, second_limit, tolerance })?;
+    let mut out = add_feature(s, p, FeatureKind::BendBody { bodies, axis, neutral: Some(neutral), first_limit, second_limit, tolerance, rigid })?;
     if let Some(o) = out.as_object_mut()
         && o.get("note").is_none_or(Value::is_null)
     {
@@ -369,6 +370,35 @@ mod tests {
             let m = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap();
             assert!((m.volume - vol(bent)).abs() < 0.1, "{limit}: volume {} vs {}", m.volume, vol(bent));
         }
+    }
+
+    /// Rigid: a pin standing on a plate rides the plate's bend without being bent. The plate's
+    /// top (y = 0) is the neutral plane, bent to radius 30 round the axis at (0, 30) along z; the
+    /// pin's foot, anchored at its circle, (10, 0, 0), keeps its 10 mm along the plate, so it lands
+    /// 1/3 rad round the bend, at (30 sin ⅓, 30 − 30 cos ⅓, 0), and the pin stands out from the
+    /// bent top towards the axis; its volume is exactly what it was.
+    #[test]
+    fn body_bend_carries_a_rigid_pin_on_its_plate() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [-10, -1.2, -4], "length": 30, "width": 1.2, "height": 8, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 0, 0], "axis": "Y", "radius": 1, "height": 2, "body_name": "Pin"}));
+        let v0 = solidcraft_kernel::measure(&s.model.state().body("Pin").unwrap().body).unwrap().volume;
+        let bend = json!({"bodies": ["Plate"], "axis": {"origin": [0, 30, 0], "dir": [0, 0, 1]}, "neutral": "XZ",
+            "rigid": [{"body": "Pin", "anchor": {"circle": [11, 0, 0]}}]});
+        run(&mut s, "body.bend", bend);
+        let v = solidcraft_kernel::measure(&s.model.state().body("Pin").unwrap().body).unwrap().volume;
+        assert!((v - v0).abs() < v0 * 1e-9, "the pin keeps its volume: {v} vs {v0}");
+        let (sin, cos) = cad_geom::det::sin_cos(1.0 / 3.0);
+        let foot = [30.0 * sin, 30.0 - 30.0 * cos, 0.0];
+        for body in ["Pin", "Plate"] {
+            let r = run(&mut s, "inspect.distance_to_body", json!({"body": body, "points": [foot]}));
+            let d = r["results"][0]["distance_mm"].as_f64().unwrap();
+            assert!(d.abs() < 1e-6, "the foot is on {body}: {d}");
+        }
+        // The pin's middle, 1 up its axis, which now points from the bent top at the bend's axis.
+        let c = solidcraft_kernel::measure_mass(&s.model.state().body("Pin").unwrap().body).unwrap().centroid;
+        let want = [foot[0] - sin, foot[1] + cos, 0.0];
+        assert!((c.x - want[0]).abs() < 1e-6 && (c.y - want[1]).abs() < 1e-6 && c.z.abs() < 1e-6, "{c:?} vs {want:?}");
     }
 
     /// A limit must be square to the way the part runs round the bend: a face that is slanted

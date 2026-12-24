@@ -37,6 +37,12 @@ pub struct BendBodyParams {
     /// Refitting tolerance (length, default `0.005 mm`).
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Bodies carried along without being deformed (Rigid): each a body's name, or `{body,
+    /// anchor?}`. Each is moved and turned as the deformation moves and turns space at its anchor
+    /// (a frame as Align's `from_frame` takes one; default its centre of mass), keeping its shape
+    /// and size. A body is either in `bodies` or here, never both.
+    #[serde(default)]
+    pub rigid: Option<Vec<super::align::RigidBodyParam>>,
     /// The feature's name in the timeline.
     #[serde(default)]
     pub name: Option<String>,

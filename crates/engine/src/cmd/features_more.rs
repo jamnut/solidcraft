@@ -1250,10 +1250,17 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
     if let Some(other) = [key.to_string(), format!("{key}_face"), format!("{key}_plane")].into_iter().find(|k| p.get(k).is_some()) {
         return Err(bad(cmd, format!("give `{fk}` or `{other}`, not both")));
     }
+    frame_param(s, v, cmd, &fk, bodies).map(Some)
+}
+
+/// The frame `v` (the value of key `fk` of command `cmd`) as Align's `from_frame` takes one: a
+/// joint origin as joint.create takes one, or `{sketch, point|curve}`. Every body of `bodies`
+/// must be in the frame's component, which must be placed once.
+pub(crate) fn frame_param(s: &Session, v: &Value, cmd: &str, fk: &str, bodies: &[String]) -> Result<AlignFrame> {
     let st = s.model.state();
     let (frame, on) = match v.get("sketch") {
         Some(sk) => {
-            let sketch = super::features::sketch_id(s, Some(sk), cmd, &fk)?;
+            let sketch = super::features::sketch_id(s, Some(sk), cmd, fk)?;
             let frame = match sketch_frame_id(v) {
                 Some(SketchFrameId::Point(point)) => AlignFrame::SketchPoint { sketch: SketchId(sketch), point },
                 Some(SketchFrameId::Curve(curve)) => AlignFrame::SketchCurve { sketch: SketchId(sketch), curve },
@@ -1279,7 +1286,46 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
         return Err(bad(cmd, format!("not supported yet: `{fk}` on a component placed more than once")));
     }
     frame.resolve(&s.doc, &st).map_err(|e| bad(cmd, format!("`{fk}`: {e}")))?;
-    Ok(Some(frame))
+    Ok(frame)
+}
+
+/// The bodies a deform command (`cmd`) carries along without deforming them, from its `rigid`
+/// key: each a body's name, or `{body, anchor?}` with `anchor` a frame as Align's `from_frame`
+/// takes one. None when the key is left out. A body may not be in `deformed` too.
+pub(crate) fn rigid_param(s: &Session, p: &Value, cmd: &str, deformed: &[String]) -> Result<Vec<solidcraft_doc::RigidBody>> {
+    let Some(v) = p.get("rigid").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let Some(list) = v.as_array() else {
+        return Err(bad(cmd, "`rigid` must list bodies: names, or {body, anchor?}"));
+    };
+    if list.len() > 1024 {
+        return Err(bad(cmd, "too many rigid bodies"));
+    }
+    let mut out: Vec<solidcraft_doc::RigidBody> = Vec::with_capacity(list.len());
+    for item in list {
+        let (name, anchor) = match item {
+            Value::String(n) => (n.clone(), None),
+            Value::Object(o) => {
+                if let Some(k) = o.keys().find(|k| *k != "body" && *k != "anchor") {
+                    return Err(bad(cmd, format!("`rigid`: unknown key `{k}` (a rigid body takes `body` and `anchor`)")));
+                }
+                let n = o.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`rigid`: each entry needs `body`, a body's name"))?;
+                (n.to_owned(), o.get("anchor").filter(|a| !a.is_null()))
+            }
+            _ => return Err(bad(cmd, "`rigid` must list bodies: names, or {body, anchor?}")),
+        };
+        if s.model.state().body(&name).is_none() {
+            return Err(bad(cmd, format!("`rigid`: no body `{name}`")));
+        }
+        if deformed.contains(&name) {
+            return Err(bad(cmd, format!("`rigid`: `{name}` is in `bodies` too: a body is either deformed or carried rigidly")));
+        }
+        if out.iter().any(|r| r.body == name) {
+            return Err(bad(cmd, format!("`rigid`: `{name}` is listed twice")));
+        }
+        let anchor = anchor.map(|a| frame_param(s, a, cmd, "anchor", std::slice::from_ref(&name))).transpose()?;
+        out.push(solidcraft_doc::RigidBody { body: solidcraft_doc::BodyName::from(name), anchor });
+    }
+    Ok(out)
 }
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
