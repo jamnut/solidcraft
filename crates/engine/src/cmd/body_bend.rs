@@ -372,6 +372,57 @@ mod tests {
         }
     }
 
+    // Rigid bodies on the plate of `rigid_session`: its top (y = 0) is the neutral plane, bent
+    // to radius 30 round the axis at (0, 30) along z, so the plate's point x along the top
+    // lands `x / 30` rad round the bend.
+
+    /// A 30 x 1.2 x 8 plate under y = 0 from x = -10, and a pin (radius 1, 2 tall, up y) on its
+    /// top at x = `at` for each `(name, at)`.
+    fn rigid_session(pins: &[(&str, f64)]) -> Session {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [-10, -1.2, -4], "length": 30, "width": 1.2, "height": 8, "body_name": "Plate"}));
+        for (name, at) in pins {
+            run(&mut s, "solid.cylinder", json!({"base": [at, 0, 0], "axis": "Y", "radius": 1, "height": 2, "body_name": name}));
+        }
+        s
+    }
+
+    /// The bend of `rigid_session` with `extra` keys added.
+    fn rigid_bend(extra: Value) -> Value {
+        let mut p = json!({"bodies": ["Plate"], "axis": {"origin": [0, 30, 0], "dir": [0, 0, 1]}, "neutral": "XZ", "name": "Bend1"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    }
+
+    /// Where the bend takes the top's point at `x`, and the top's outward normal there.
+    fn bent_top(x: f64) -> ([f64; 3], [f64; 3]) {
+        let (sin, cos) = cad_geom::det::sin_cos(x / 30.0);
+        ([30.0 * sin, 30.0 - 30.0 * cos, 0.0], [-sin, cos, 0.0])
+    }
+
+    fn centre(s: &Session, body: &str) -> [f64; 3] {
+        let c = solidcraft_kernel::measure_mass(&s.model.state().body(body).unwrap().body).unwrap().centroid;
+        [c.x, c.y, c.z]
+    }
+
+    fn gap(s: &mut Session, body: &str, p: [f64; 3]) -> f64 {
+        let r = run(s, "inspect.distance_to_body", json!({"body": body, "points": [p]}));
+        r["results"][0]["distance_mm"].as_f64().unwrap_or_else(|| panic!("{r}"))
+    }
+
+    fn near(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+        (0..3).all(|i| (a[i] - b[i]).abs() < tol)
+    }
+
+    /// A pin anchored at its foot, `at` along the top, stands on the bent top there: its middle
+    /// is 1 out along the bent top's normal from where the foot lands.
+    fn pin_middle(at: f64) -> [f64; 3] {
+        let (foot, up) = bent_top(at);
+        [foot[0] + up[0], foot[1] + up[1], foot[2] + up[2]]
+    }
+
     /// Rigid: a pin standing on a plate rides the plate's bend without being bent. The plate's
     /// top (y = 0) is the neutral plane, bent to radius 30 round the axis at (0, 30) along z; the
     /// pin's foot, anchored at its circle, (10, 0, 0), keeps its 10 mm along the plate, so it lands
@@ -399,6 +450,162 @@ mod tests {
         let c = solidcraft_kernel::measure_mass(&s.model.state().body("Pin").unwrap().body).unwrap().centroid;
         let want = [foot[0] - sin, foot[1] + cos, 0.0];
         assert!((c.x - want[0]).abs() < 1e-6 && (c.y - want[1]).abs() < 1e-6 && c.z.abs() < 1e-6, "{c:?} vs {want:?}");
+    }
+
+    /// Rigid with limits at x = 0 and x = 6: a pin at x = 3 rides the bend, a third of the way
+    /// round its 0.2 rad; a pin at x = 10, past the second limit, rides the straight run on past
+    /// it, 4 mm along the bend's end tangent, turned the full 0.2 rad. Both stand on the plate.
+    #[test]
+    fn body_bend_carries_rigid_pins_inside_and_past_its_limits() {
+        let mut s = rigid_session(&[("Inside", 3.0), ("Past", 10.0)]);
+        run(
+            &mut s,
+            "body.bend",
+            rigid_bend(json!({"first_limit": {"point": [0, 0, 0]}, "second_limit": {"point": [6, 0, 0]},
+            "rigid": [{"body": "Inside", "anchor": {"circle": [4, 0, 0]}}, {"body": "Past", "anchor": {"circle": [11, 0, 0]}}]})),
+        );
+        let (inside_foot, _) = bent_top(3.0);
+        assert!(near(centre(&s, "Inside"), pin_middle(3.0), 1e-6), "{:?}", centre(&s, "Inside"));
+        let (end, up) = bent_top(6.0);
+        let tangent = [up[1], -up[0], 0.0];
+        let foot = [end[0] + 4.0 * tangent[0], end[1] + 4.0 * tangent[1], 0.0];
+        let want = [foot[0] + up[0], foot[1] + up[1], 0.0];
+        assert!(near(centre(&s, "Past"), want, 1e-6), "{:?} vs {want:?}", centre(&s, "Past"));
+        for (body, p) in [("Inside", inside_foot), ("Past", foot)] {
+            assert!(gap(&mut s, body, p).abs() < 1e-6 && gap(&mut s, "Plate", p).abs() < 1e-6, "{body}'s foot is on the plate");
+        }
+    }
+
+    /// Several rigid bodies each follow their own anchor, whatever order they are listed in.
+    #[test]
+    fn body_bend_carries_several_rigid_bodies_each_by_its_anchor() {
+        for order in [["A", "B"], ["B", "A"]] {
+            let mut s = rigid_session(&[("A", 5.0), ("B", 15.0)]);
+            let foot = |name: &str| if name == "A" { json!([6, 0, 0]) } else { json!([16, 0, 0]) };
+            let rigid: Vec<Value> = order.iter().map(|n| json!({"body": n, "anchor": {"circle": foot(n)}})).collect();
+            run(&mut s, "body.bend", rigid_bend(json!({"rigid": rigid})));
+            assert!(near(centre(&s, "A"), pin_middle(5.0), 1e-6), "{order:?}: {:?}", centre(&s, "A"));
+            assert!(near(centre(&s, "B"), pin_middle(15.0), 1e-6), "{order:?}: {:?}", centre(&s, "B"));
+        }
+    }
+
+    /// A rigid body in another component rides the bend as one in the plate's does; an anchor
+    /// in another component than its body is refused, and nothing is added.
+    #[test]
+    fn body_bend_carries_a_rigid_body_of_another_component() {
+        let mut s = rigid_session(&[]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+        run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "a"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.create", json!({"name": "PinPart"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 0, 0], "axis": "Y", "radius": 1, "height": 2, "body_name": "Pin"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let features = s.doc.features.len();
+        let refused = s.execute("body.bend", &rigid_bend(json!({"rigid": [{"body": "Pin", "anchor": {"sketch": "Marks", "point": "a"}}]})));
+        assert!(refused.is_err(), "an anchor in the plate's component for a pin in PinPart");
+        assert_eq!(s.doc.features.len(), features, "nothing was added");
+        run(&mut s, "body.bend", rigid_bend(json!({"rigid": ["Pin"]})));
+        // Unanchored, the pin follows the bend at its centre of mass, (10, 1, 0), on the line through
+        // the axis its foot is on, which the bend turns rigidly: it lands as one anchored at its foot.
+        assert!(near(centre(&s, "Pin"), pin_middle(10.0), 1e-6), "{:?}", centre(&s, "Pin"));
+    }
+
+    /// A design with rigid bodies saves them and opens with them where they were: an anchored one
+    /// as {body, anchor}, a plain one as {body}; a design that lists a rigid body by its name
+    /// alone opens the same.
+    #[test]
+    fn rigid_bodies_are_saved_and_open_where_they_were() {
+        let mut s = rigid_session(&[("Pin", 10.0), ("Peg", 15.0)]);
+        run(&mut s, "body.bend", rigid_bend(json!({"rigid": [{"body": "Pin", "anchor": {"circle": [11, 0, 0]}}, "Peg"]})));
+        let (pin, peg) = (centre(&s, "Pin"), centre(&s, "Peg"));
+        let text = s.doc.to_json();
+        let mut saved: Value = serde_json::from_str(&text).unwrap();
+        let bend = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Bend1").unwrap();
+        let kind = if bend.get("kind").is_some() { &mut bend["kind"] } else { bend };
+        assert_eq!(kind["rigid"][0]["body"], "Pin", "{kind}");
+        assert!(kind["rigid"][0]["anchor"].is_object(), "{kind}");
+        assert_eq!(kind["rigid"][1], json!({"body": "Peg"}), "{kind}");
+        kind["rigid"][1] = json!("Peg");
+        for design in [text, saved.to_string()] {
+            let opened = Session::new(solidcraft_doc::format::read(&design).unwrap());
+            assert!(near(centre(&opened, "Pin"), pin, 1e-9) && near(centre(&opened, "Peg"), peg, 1e-9));
+        }
+    }
+
+    /// Editing the bend's anchor: a sketch point on the same line through the axis as the pin's
+    /// foot (inside the pin, at (10, 1.5)) leaves the pin where it was; one 2 mm along, at
+    /// (12, 0), makes the pin follow the bend there: it turns 0.4 rad and lands 2 mm back from
+    /// that point along the bent top's tangent.
+    #[test]
+    fn body_bend_edits_its_rigid_anchor() {
+        let mut s = rigid_session(&[("Pin", 10.0)]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+        run(&mut s, "sketch.point", json!({"point": [10, 1.5], "id": "on"}));
+        run(&mut s, "sketch.point", json!({"point": [12, 0], "id": "off"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "body.bend", rigid_bend(json!({"rigid": [{"body": "Pin", "anchor": {"circle": [11, 0, 0]}}]})));
+        let redefine = |s: &mut Session, point: &str| {
+            let params = rigid_bend(json!({"rigid": [{"body": "Pin", "anchor": {"sketch": "Marks", "point": point}}]}));
+            run(s, "timeline.redefine", json!({"feature": "Bend1", "command": "body.bend", "params": params}));
+        };
+        redefine(&mut s, "on");
+        assert!(near(centre(&s, "Pin"), pin_middle(10.0), 1e-6), "{:?}", centre(&s, "Pin"));
+        redefine(&mut s, "off");
+        let (at, up) = bent_top(12.0);
+        let tangent = [up[1], -up[0], 0.0];
+        let want = [at[0] - 2.0 * tangent[0] + up[0], at[1] - 2.0 * tangent[1] + up[1], 0.0];
+        assert!(near(centre(&s, "Pin"), want, 1e-6), "{:?} vs {want:?}", centre(&s, "Pin"));
+    }
+
+    /// An anchor on the pin follows the design: the pin placed by a parameter rides the bend to
+    /// where the parameter puts it.
+    #[test]
+    fn a_rigid_anchor_follows_a_parameter() {
+        let mut s = rigid_session(&[]);
+        run(&mut s, "parameters.add", json!({"name": "X", "expression": "10 mm"}));
+        run(&mut s, "solid.cylinder", json!({"base": ["X", 0, 0], "axis": "Y", "radius": 1, "height": 2, "body_name": "Pin"}));
+        run(&mut s, "body.bend", rigid_bend(json!({"rigid": [{"body": "Pin", "anchor": {"circle": [11, 0, 0]}}]})));
+        assert!(near(centre(&s, "Pin"), pin_middle(10.0), 1e-6), "{:?}", centre(&s, "Pin"));
+        run(&mut s, "parameters.change", json!({"name": "X", "expression": "5 mm"}));
+        assert!(near(centre(&s, "Pin"), pin_middle(5.0), 1e-6), "{:?}", centre(&s, "Pin"));
+    }
+
+    /// An anchor a later feature named: a pin shelled open at its top, anchored at its inside
+    /// floor's circle, still rides the bend when the wall thickness changes; its foot and its
+    /// inside floor's middle (`T` up its axis) land where the bend takes them.
+    #[test]
+    fn a_rigid_anchor_on_a_shelled_body_follows_the_shell() {
+        let mut s = rigid_session(&[("Pin", 10.0)]);
+        run(&mut s, "parameters.add", json!({"name": "T", "expression": "0.2 mm"}));
+        run(&mut s, "solid.shell", json!({"faces": [[10, 2, 0.5]], "thickness": "T"}));
+        run(&mut s, "body.bend", rigid_bend(json!({"rigid": [{"body": "Pin", "anchor": {"circle": [10.8, 0.2, 0]}}]})));
+        let (foot, up) = bent_top(10.0);
+        for t in [0.2, 0.4] {
+            run(&mut s, "parameters.change", json!({"name": "T", "expression": format!("{t} mm")}));
+            let floor = [foot[0] + t * up[0], foot[1] + t * up[1], 0.0];
+            for p in [foot, floor] {
+                assert!(gap(&mut s, "Pin", p).abs() < 1e-6, "T = {t}: {p:?} is on the pin");
+            }
+            assert!(gap(&mut s, "Plate", foot).abs() < 1e-6, "T = {t}: the foot is on the plate");
+        }
+    }
+
+    /// Bend refuses the rigid bodies Twist refuses.
+    #[test]
+    fn body_bend_refuses_bad_rigid_bodies() {
+        let mut s = rigid_session(&[("Pin", 10.0)]);
+        for rigid in [
+            json!(["Plate"]),
+            json!(["Nope"]),
+            json!(["Pin", "Pin"]),
+            json!([{"anchor": {"circle": [11, 0, 0]}}]),
+            json!([{"body": "Pin", "anchor": 3}]),
+            json!([{"body": "Pin", "at": [0, 0, 0]}]),
+            json!("Pin"),
+        ] {
+            assert!(s.execute("body.bend", &rigid_bend(json!({"rigid": rigid}))).is_err(), "accepted {rigid}");
+        }
+        assert_eq!(s.doc.features.len(), 2, "nothing was added");
     }
 
     /// A limit must be square to the way the part runs round the bend: a face that is slanted

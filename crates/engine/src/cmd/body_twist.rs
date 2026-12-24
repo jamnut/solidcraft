@@ -200,6 +200,25 @@ mod tests {
         assert!((0..3).all(|i| (c[i] - want[i]).abs() < 1e-6), "{c:?} vs {want:?}");
     }
 
+    /// Undo puts a rigid body back where it was drawn, and redo carries it again.
+    #[test]
+    fn body_twist_undo_and_redo_move_a_rigid_body_back_and_again() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [0, -5, 0], "length": 40, "width": 10, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 0, 2], "radius": 2, "height": 3, "body_name": "Boss"}));
+        let drawn = centre(&s, "Boss");
+        let twist = json!({"bodies": ["Plate"], "axis": {"origin": [0, 0, 1], "dir": [1, 0, 0]}, "length": 40, "angle": 90,
+            "rigid": [{"body": "Boss", "anchor": {"circle": [32, 0, 2]}}]});
+        run(&mut s, "body.twist", twist);
+        let carried = centre(&s, "Boss");
+        assert!((carried[1] - drawn[1]).abs() > 1.0, "the twist moved the boss: {carried:?}");
+        let same = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(same(centre(&s, "Boss"), drawn), "{:?}", centre(&s, "Boss"));
+        run(&mut s, "edit.redo", json!({}));
+        assert!(same(centre(&s, "Boss"), carried), "{:?}", centre(&s, "Boss"));
+    }
+
     /// A rigid body must be a body, listed once, and not deformed too; its anchor must be a frame.
     #[test]
     fn body_twist_refuses_bad_rigid_bodies() {

@@ -136,6 +136,47 @@ mod tests {
             assert!(d.abs() < tol, "the foot is on {body}: {d}");
         }
     }
+    /// A wedge (a taper only along z) carries a boss anchored off its axis, on the plate's top
+    /// at (30, 0, 1): the top there is at z = 0.625 and slopes down by 0.5/40 along x, so the
+    /// boss lands with its foot at (30, 0, 0.625) and its axis along the tapered top's normal,
+    /// (0.0125, 0, 1) made a unit: its middle is 1.5 out along it. It keeps its volume.
+    #[test]
+    fn body_taper_wedge_turns_a_rigid_boss_to_its_slope() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [0, -5, -1], "length": 40, "width": 10, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 0, 1], "radius": 2, "height": 3, "body_name": "Boss"}));
+        let v0 = measure(&s, "Boss").0;
+        let taper = json!({"bodies": ["Plate"], "axis": {"origin": [0, 0, 0], "dir": [1, 0, 0]}, "direction": "Z", "length": 40, "scale": 0.5,
+            "rigid": [{"body": "Boss", "anchor": {"circle": [32, 0, 1]}}]});
+        run(&mut s, "body.taper", taper);
+        assert!((measure(&s, "Boss").0 - v0).abs() < v0 * 1e-9, "the boss keeps its volume");
+        let k = 1.0 / (1.0 + 0.0125_f64 * 0.0125).sqrt();
+        let want = [30.0 + 1.5 * 0.0125 * k, 0.0, 0.625 + 1.5 * k];
+        let c = solidcraft_kernel::measure_mass(&s.model.state().body("Boss").unwrap().body).unwrap().centroid;
+        assert!((c.x - want[0]).abs() < 1e-6 && c.y.abs() < 1e-6 && (c.z - want[2]).abs() < 1e-6, "{c:?} vs {want:?}");
+    }
+
+    /// Taper refuses the rigid bodies Twist refuses.
+    #[test]
+    fn body_taper_refuses_bad_rigid_bodies() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [0, -5, -1], "length": 40, "width": 10, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 0, 1], "radius": 2, "height": 3, "body_name": "Boss"}));
+        for rigid in [
+            json!(["Plate"]),
+            json!(["Nope"]),
+            json!(["Boss", "Boss"]),
+            json!([{"anchor": {"circle": [32, 0, 1]}}]),
+            json!([{"body": "Boss", "anchor": 3}]),
+            json!([{"body": "Boss", "at": [0, 0, 0]}]),
+            json!("Boss"),
+        ] {
+            let p = json!({"bodies": ["Plate"], "axis": "X", "length": 40, "scale": 0.5, "rigid": rigid});
+            assert!(s.execute("body.taper", &p).is_err(), "accepted {rigid}");
+        }
+        assert_eq!(s.doc.features.len(), 2, "nothing was added");
+    }
+
     /// A 4 x 4 x 30 bar along Z tapered to half size over 10 mm from z = 10: 160 mm³ below the
     /// start, a frustum of 160 (1 + 1/2 + 1/4) / 3 and 40 past the end, whose square is half as
     /// wide. It follows a scale parameter (at 1 the bar is as it was), and undo takes the taper
