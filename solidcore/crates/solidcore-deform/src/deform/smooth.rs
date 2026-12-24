@@ -75,7 +75,7 @@ impl Even {
             .iter()
             .rev()
             .find(|a| t >= a.lo)
-            .or(self.arcs.first())
+            .or_else(|| self.arcs.first())
         else {
             return t;
         };
@@ -94,7 +94,7 @@ impl Even {
             .iter()
             .rev()
             .find(|a| angle >= a.from)
-            .or(self.arcs.first())
+            .or_else(|| self.arcs.first())
         else {
             return s;
         };
@@ -122,7 +122,7 @@ fn arcs_of(knots: &[f64], deg: usize, lines: &[Vec<[f64; 4]>]) -> Option<(Even, 
     for i in 0..count {
         let (lo, lo2) = (*knots.get(2 * i + 1)?, *knots.get(2 * i + 2)?);
         let (hi, hi2) = (*knots.get(2 * i + 3)?, *knots.get(2 * i + 4)?);
-        if lo != lo2 || hi != hi2 || !(hi > lo) {
+        if lo != lo2 || hi != hi2 || hi.is_nan() || lo.is_nan() || hi <= lo {
             return None;
         }
         let mut cos = None;
@@ -132,7 +132,13 @@ fn arcs_of(knots: &[f64], deg: usize, lines: &[Vec<[f64; 4]>]) -> Option<(Even, 
                 l.get(2 * i + 1)?[3] / l.first()?[3],
                 l.get(2 * i + 2)?[3] / l.first()?[3],
             );
-            if !(w0 > 0.0) || (w2 - 1.0).abs() > 1e-9 || !(w1 > 1e-3 && w1 < 1.0 - 1e-9) {
+            if w0.is_nan()
+                || w0 <= 0.0
+                || (w2 - 1.0).abs() > 1e-9
+                || w1.is_nan()
+                || w1 <= 1e-3
+                || w1 >= 1.0 - 1e-9
+            {
                 return None;
             }
             if (w1 - *cos.get_or_insert(w1)).abs() > 1e-9 {
@@ -463,9 +469,8 @@ fn smooth_trim(
     joints: &[f64],
     size: [f64; 2],
 ) -> Result<Option<Curve>> {
-    let (a, b) = edge.map_or((interval.min(), interval.max()), |e| {
-        (e.interval.min(), e.interval.max())
-    });
+    let over = edge.map_or(interval, |e| e.interval);
+    let (a, b) = (over.min(), over.max());
     let at = |s: f64| -> Result<[f64; 2]> {
         let t = edge
             .map_or(s, |e| e.even.own_of(s))

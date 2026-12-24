@@ -610,8 +610,8 @@ fn deform_brep_with(
             let kind: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
             eprintln!("[diag] face {f:?} ({kind}) trims u[{:.4},{:.4}] v[{:.4},{:.4}]: piece {piece:?} slack {slack:.2e}", trims.u_min(), trims.u_max(), trims.v_min(), trims.v_max());
         }
-        let face_map: &dyn SpaceMap = match piece {
-            Some(i) => pieces[i].as_ref(),
+        let face_map: &dyn SpaceMap = match piece.and_then(|i| pieces.get(i)) {
+            Some(p) => p.as_ref(),
             None => map,
         };
         if exact {
@@ -665,8 +665,8 @@ fn deform_brep_with(
     };
     let shared: Option<Vec<&(dyn SpaceMap + Sync)>> = fit_jobs
         .iter()
-        .map(|j| match j.2 {
-            Some(i) => pieces[i].as_sync(),
+        .map(|j| match j.2.and_then(|i| pieces.get(i)) {
+            Some(p) => p.as_sync(),
             None => map.as_sync(),
         })
         .collect();
@@ -678,8 +678,12 @@ fn deform_brep_with(
                 .collect::<Result<_>>()?;
             solidcore_kernel::work_out_beside(k, fit_jobs.len(), |wk, i| {
                 let t = std::time::Instant::now();
-                let (f, domain, _, slack) = &fit_jobs[i];
-                let r = refit_surface(wk, surfaces[i], domain, maps[i], fit_tol - slack);
+                let (Some((f, domain, _, slack)), Some(surface), Some(map)) =
+                    (fit_jobs.get(i), surfaces.get(i), maps.get(i))
+                else {
+                    return Err(SolidError::port_invariant(OP, "a face for every fit"));
+                };
+                let r = refit_surface(wk, surface, domain, *map, fit_tol - slack);
                 if diag() {
                     eprintln!("[diag] refit face {:?}: {} ms", f, t.elapsed().as_millis());
                 }
@@ -699,8 +703,8 @@ fn deform_brep_with(
     } else {
         for (f, domain, piece, slack) in &fit_jobs {
             working.face(*f);
-            let face_map: &dyn SpaceMap = match piece {
-                Some(i) => pieces[*i].as_ref(),
+            let face_map: &dyn SpaceMap = match piece.and_then(|i| pieces.get(i)) {
+                Some(p) => p.as_ref(),
                 None => map,
             };
             let (refitted, bound) =
@@ -874,7 +878,7 @@ fn deform_brep_with(
                     let e = out.edgeuse(eu)?.edge;
                     match (e, eu1::uv_trim_curve(&out, eu)?) {
                         (Some(e), (Some(c), _)) if !reparameterized.contains(&e) => {
-                            trims.push((eu, c.clone()))
+                            trims.push((eu, c.clone()));
                         }
                         _ => keep = false,
                     }
@@ -894,17 +898,7 @@ fn deform_brep_with(
     // the projection they would replace (most of the edit's time). `SC_DEFORM_PROJECT_ALL=1`
     // projects every face first, as before.
     let project_all = std::env::var("SC_DEFORM_PROJECT_ALL").is_ok_and(|v| v == "1");
-    if !project_all {
-        apply_deformed_geometry_with(
-            k,
-            &mut out,
-            &mapped_vertices,
-            mapped_curves,
-            mapped_surfaces,
-            &selected_faces,
-            Some((&kept_pcurves, &project_faces)),
-        )?;
-    } else {
+    if project_all {
         apply_deformed_geometry(
             k,
             &mut out,
@@ -923,6 +917,16 @@ fn deform_brep_with(
                 None,
             )?;
         }
+    } else {
+        apply_deformed_geometry_with(
+            k,
+            &mut out,
+            &mapped_vertices,
+            mapped_curves,
+            mapped_surfaces,
+            &selected_faces,
+            Some((&kept_pcurves, &project_faces)),
+        )?;
     }
 
     // 4b. A rebuilt trim along its surface's own boundary may stray a hair outside the
@@ -1303,16 +1307,28 @@ fn face_clip_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Box3>> {
         Err(_) => return Ok(None),
     };
     let (lo, hi) = (e.min(), e.max());
-    let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
-    if !lo.iter().chain(&hi).all(|x| x.is_finite()) || (0..3).any(|i| lo[i] > hi[i]) {
+    let b: Box3 = [(lo.x, hi.x), (lo.y, hi.y), (lo.z, hi.z)];
+    if !b
+        .iter()
+        .all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
+    {
         return Ok(None);
     }
     // The box is of the surface's points on the face, so only its own accuracy is covered
     // (not the face's modelling tolerance: past a twist's end plane a piece parts from the
     // map in proportion, and the budget is a share of the fit tolerance).
-    let grow =
-        1e-9 + 16.0 * f64::EPSILON * lo.iter().chain(&hi).fold(0.0_f64, |m, x| m.max(x.abs()));
-    Ok(Some(std::array::from_fn(|i| (lo[i] - grow, hi[i] + grow))))
+    let grow = 1e-9
+        + 16.0
+            * f64::EPSILON
+            * b.iter()
+                .fold(0.0_f64, |m, (lo, hi)| m.max(lo.abs()).max(hi.abs()));
+    Ok(Some(b.map(|(lo, hi)| (lo - grow, hi + grow))))
+}
+
+/// What `a` and `b` have in common along each axis; its ends are the wrong way round where nothing.
+fn meet([ax, ay, az]: Box3, [bx, by, bz]: Box3) -> Box3 {
+    let along = |a: (f64, f64), b: (f64, f64)| (a.0.max(b.0), a.1.min(b.1));
+    [along(ax, bx), along(ay, by), along(az, bz)]
 }
 
 /// Prototype (lattice-deform): a [`SurfaceKind::Plane`] `image` of `surface` over `domain`
@@ -1326,12 +1342,12 @@ fn widen_plane_over_image(
     domain: &Extent2d,
     map: &dyn SpaceMap,
 ) -> Result<()> {
+    const N: u32 = 8;
     let SurfaceKind::Plane(plane) = image.kind() else {
         return Ok(());
     };
     let cur = plane.natural_uv_domain();
     let (mut u0, mut u1, mut v0, mut v1) = (cur.u_min(), cur.u_max(), cur.v_min(), cur.v_max());
-    const N: u32 = 8;
     for i in 0..=N {
         for j in 0..=N {
             let uv = domain.evaluate(f64::from(i) / f64::from(N), f64::from(j) / f64::from(N));
@@ -1382,9 +1398,7 @@ fn surface_piece(
         let best = (0..count)
             .filter_map(|i| {
                 let h = match clip {
-                    Some(c) => {
-                        std::array::from_fn(|j| (hull[j].0.max(c[j].0), hull[j].1.min(c[j].1)))
-                    }
+                    Some(c) => meet(hull, c),
                     None => hull,
                 };
                 piece_gap(i, h).map(|g| (i, g))
@@ -1408,7 +1422,7 @@ fn surface_piece(
     let grown = |b: Box3| -> Option<Box3> {
         let b = b.map(|(lo, hi)| (lo - pad, hi + pad));
         let Some(c) = clip else { return Some(b) };
-        let m: Box3 = std::array::from_fn(|i| (b[i].0.max(c[i].0), b[i].1.min(c[i].1)));
+        let m = meet(b, c);
         m.iter().all(|&(lo, hi)| lo <= hi).then_some(m)
     };
     let mut best: Option<(usize, f64)> = None;
@@ -1740,7 +1754,9 @@ fn refit_surface(
                     } else {
                         3
                     };
-                    hist[band] += 1;
+                    if let Some(cells) = hist.get_mut(band) {
+                        *cells += 1;
+                    }
                     // Interior: away from the first and last grid cell in both directions.
                     if i >= 8 && i <= n - 8 && j >= 8 && j <= m - 8 {
                         interior = interior.max(d);
@@ -1839,12 +1855,12 @@ fn source_breaks(k: &Kernel, surface: &Surface, dom: &Extent2d) -> Result<(Vec<f
         let eps = 1e-9 * (hi - lo).abs().max(1.0);
         let mut out: Vec<f64> = Vec::new();
         let mut i = 0;
-        while i < knots.len() {
-            let x = knots[i];
-            let mut mult = 1;
-            while i + mult < knots.len() && (knots[i + mult] - x).abs() <= 1e-12 {
-                mult += 1;
-            }
+        while let Some(&x) = knots.get(i) {
+            let mult = 1 + knots
+                .iter()
+                .skip(i + 1)
+                .take_while(|&&y| (y - x).abs() <= 1e-12)
+                .count();
             if x > lo + eps && x < hi - eps && mult + 1 >= p {
                 out.push(x);
             }
@@ -1871,6 +1887,7 @@ fn span_params_knots(b: &[f64], per: usize) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// [`span_params_knots`] with its own sample count per span (each at least 3).
+#[allow(clippy::indexing_slicing)] // `b` has a break at each end, `pers` one count per span
 fn span_params_knots_each(b: &[f64], pers: &[usize]) -> (Vec<f64>, Vec<f64>) {
     let m = b.len() - 1;
     let mut params = Vec::with_capacity(pers.iter().sum::<usize>() + 1);
@@ -1902,6 +1919,7 @@ fn span_params_knots_each(b: &[f64], pers: &[usize]) -> (Vec<f64>, Vec<f64>) {
 
 /// The knots of the cubic that interpolates samples at `params` and closes on itself smoothly:
 /// a knot at every sample, two control points more than samples, settled by [`seam_rows`].
+#[allow(clippy::indexing_slicing)] // `params` holds at least both ends
 fn closed_knots(params: &[f64]) -> Vec<f64> {
     let (a, b) = (params[0], params[params.len() - 1]);
     let mut knots = vec![a; 3];
@@ -1912,6 +1930,7 @@ fn closed_knots(params: &[f64]) -> Vec<f64> {
 
 /// The two conditions that a clamped cubic on `knots` leaves its end as it starts: the first and
 /// the second derivatives agree (right-hand sides zero).
+#[allow(clippy::indexing_slicing)] // `closed_knots` gives at least 8 knots, so `n` >= 3 control points
 fn seam_rows(knots: &[f64]) -> [Vec<f64>; 2] {
     let n = knots.len() - 4;
     let (h1, h2) = (knots[4] - knots[3], knots[5] - knots[3]);
@@ -2011,6 +2030,7 @@ fn curve_closes_smoothly(curve: &Curve, t0: f64, t1: f64) -> Result<bool> {
 }
 
 /// Row of all cubic-or-other B-spline basis values at `t` (NURBS Book A2.1/A2.2), length `ncp`.
+#[allow(clippy::indexing_slicing)] // `p <= span < ncp` and `knots` has `ncp + p + 1`
 pub(crate) fn basis_row(knots: &[f64], p: usize, t: f64, ncp: usize) -> Vec<f64> {
     let mut span = p;
     if t >= knots[ncp] {
@@ -2045,6 +2065,7 @@ pub(crate) fn basis_row(knots: &[f64], p: usize, t: f64, ncp: usize) -> Vec<f64>
 
 /// Solves `a · x = b` for several right-hand sides by Gaussian elimination with partial
 /// pivoting; `None` when singular (Schoenberg-Whitney violated).
+#[allow(clippy::indexing_slicing)] // `a` is square, `b` as long; `r`, `c`, `col` < `n`
 fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<[f64; 3]>) -> Option<Vec<[f64; 3]>> {
     let n = a.len();
     for col in 0..n {
@@ -2059,35 +2080,34 @@ fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<[f64; 3]>) -> Option<Vec<[f64; 3
             if f == 0.0 {
                 continue;
             }
-            for c in col..n {
-                a[r][c] -= f * a[col][c];
-            }
-            for d in 0..3 {
-                b[r][d] -= f * b[col][d];
-            }
+            let (top, rest) = a.split_at_mut(r);
+            rest[0][col..]
+                .iter_mut()
+                .zip(&top[col][col..])
+                .for_each(|(v, x)| *v -= f * x);
+            let from = b[col];
+            b[r].iter_mut().zip(from).for_each(|(v, x)| *v -= f * x);
         }
     }
     for r in (0..n).rev() {
         for c in r + 1..n {
-            for d in 0..3 {
-                b[r][d] -= a[r][c] * b[c][d];
-            }
+            let (f, from) = (a[r][c], b[c]);
+            b[r].iter_mut().zip(from).for_each(|(v, x)| *v -= f * x);
         }
-        for d in 0..3 {
-            b[r][d] /= a[r][r];
-        }
+        let piv = a[r][r];
+        b[r].iter_mut().for_each(|v| *v /= piv);
     }
     Some(b)
 }
 
 /// Solves `a · x = b` for many right-hand sides at once (rows of `b`), one elimination with
 /// partial pivoting; `None` when singular.
+#[allow(clippy::indexing_slicing)] // `a` is square, `b` as long; `r`, `c`, `col` < `n`
 pub(crate) fn solve_dense_rows(
     mut a: Vec<Vec<f64>>,
     mut b: Vec<Vec<f64>>,
 ) -> Option<Vec<Vec<f64>>> {
     let n = a.len();
-    let w = b.first().map_or(0, Vec::len);
     for col in 0..n {
         let piv = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
         if a[piv][col].abs() < 1e-14 {
@@ -2103,37 +2123,37 @@ pub(crate) fn solve_dense_rows(
             if f == 0.0 {
                 continue;
             }
-            for c in col..n {
-                row[c] -= f * prow[c];
-            }
-            for d in 0..w {
-                brow[d] -= f * pb[d];
-            }
+            row[col..]
+                .iter_mut()
+                .zip(&prow[col..])
+                .for_each(|(v, x)| *v -= f * x);
+            brow.iter_mut().zip(pb).for_each(|(v, x)| *v -= f * x);
         }
     }
     for r in (0..n).rev() {
-        for c in r + 1..n {
-            let f = a[r][c];
+        for (c, &f) in a[r].iter().enumerate().skip(r + 1) {
             if f == 0.0 {
                 continue;
             }
             let (head, tail) = b.split_at_mut(c);
-            let bc = &tail[0];
-            for d in 0..w {
-                head[r][d] -= f * bc[d];
-            }
+            head[r]
+                .iter_mut()
+                .zip(&tail[0])
+                .for_each(|(v, x)| *v -= f * x);
         }
         let piv = a[r][r];
-        for d in 0..w {
-            b[r][d] /= piv;
-        }
+        b[r].iter_mut().for_each(|v| *v /= piv);
     }
     Some(b)
 }
 
+/// How far apart samples of one point (a pole) may lie, mm.
+const POLE_SPREAD: f64 = 1e-6;
+
 /// Bicubic interpolation of `grid` at `us × vs` with the given (possibly multiple-knot) knot
 /// vectors, by dense collocation (the kernel's banded routine accepts simple knots only). A
 /// direction that is `closed` runs on [`closed_knots`] and joins its own start smoothly.
+#[allow(clippy::indexing_slicing)] // the solutions have `nu` and `nv` rows, the grid `us` by `vs`, none empty
 fn interp_dense(
     grid: &[Vec<Vec3>],
     us: &[f64],
@@ -2180,8 +2200,7 @@ fn interp_dense(
     // Prototype (lattice-deform): a boundary the samples collapse to one point (a pole: a wing tip,
     // a nose) gets exactly one control point along it. Interpolation leaves its row a rounding
     // apart, which the kernel's check refuses ("Bad Surf Pole Approximation") and which can fold
-    // the net beside it. The surface moves by at most the spread, under 1e-6 mm; certified after.
-    const POLE_SPREAD: f64 = 1e-6;
+    // the net beside it. The surface moves by at most [`POLE_SPREAD`]; certified after.
     let collapse = |line: &[Vec3]| -> Option<Vec3> {
         let n = line.len() as f64;
         let c = line.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n);
@@ -2197,12 +2216,14 @@ fn interp_dense(
     for (gj, cj) in [(0, 0), (vs.len() - 1, nv - 1)] {
         let col: Vec<Vec3> = grid.iter().map(|r| r[gj]).collect();
         if let Some(c) = collapse(&col) {
-            pts.iter_mut().for_each(|r| r[cj] = c);
+            for r in &mut pts {
+                r[cj] = c;
+            }
         }
     }
     let net = pts
         .into_iter()
-        .map(|r| r.into_iter().map(|p| p.to_cpoint()).collect())
+        .map(|r| r.into_iter().map(FitPoint::to_cpoint).collect())
         .collect();
     crate::nurbs::srf_basic::Surface::new(net, 3, 3, knu_vec, knv_vec)
 }
@@ -2212,6 +2233,7 @@ fn interp_dense(
 /// that is short of samples there: the error midway between two samples along a sample line of
 /// the other direction is the error of that direction's spacing alone (the fit interpolates
 /// every sample). Where neither midway error is large (the miss is between both lines), both.
+#[allow(clippy::indexing_slicing)] // `span_of` stays below the spans, which the lists run over
 fn refit_surface_spans(
     k: &Kernel,
     surface: &Surface,
@@ -2248,7 +2270,7 @@ fn refit_surface_spans(
     // (the certifier's cell cap: as many cells as the old uniform 257 × 257 grid).
     let budget = |pers: &[usize], i: usize, other: usize| {
         let n = pers.iter().sum::<usize>() + pers[i];
-        pers[i] * 2 <= MAX_SPAN_SAMPLES - 1
+        pers[i] * 2 < MAX_SPAN_SAMPLES
             && n < MAX_SURFACE_SAMPLES
             && (n + 1) * (other + 1) <= MAX_SPAN_SAMPLES * MAX_SPAN_SAMPLES
     };
@@ -2470,12 +2492,11 @@ fn blend_net_cost<'a>(
     for row in nurb.rows() {
         for q in row {
             let w = if q.w == NOW { 1.0 } else { q.w };
-            if !(w > 0.0) {
+            if w.is_nan() || w <= 0.0 {
                 return Ok(None);
             }
-            for (d, c) in [q.x / w, q.y / w, q.z / w].into_iter().enumerate() {
-                bx[d].0 = bx[d].0.min(c);
-                bx[d].1 = bx[d].1.max(c);
+            for (d, c) in bx.iter_mut().zip([q.x / w, q.y / w, q.z / w]) {
+                *d = (d.0.min(c), d.1.max(c));
             }
         }
     }
@@ -2490,12 +2511,16 @@ fn blend_net_cost<'a>(
     let Some((jac, _)) = map.enclose_jet(k, bx)? else {
         return Ok(None);
     };
-    let mag = |r: usize, c: usize| jac[r][c].0.abs().max(jac[r][c].1.abs());
-    let n_inf = (0..3)
-        .map(|r| (0..3).map(|c| mag(r, c)).sum::<f64>())
+    let [r0, r1, r2] = jac.map(|r| r.map(|(lo, hi): (f64, f64)| lo.abs().max(hi.abs())));
+    let n_inf = [r0, r1, r2]
+        .iter()
+        .map(|r| r.iter().sum::<f64>())
         .fold(0.0, f64::max);
-    let n_one = (0..3)
-        .map(|c| (0..3).map(|r| mag(r, c)).sum::<f64>())
+    let n_one = r0
+        .iter()
+        .zip(&r1)
+        .zip(&r2)
+        .map(|((a, b), c)| a + b + c)
         .fold(0.0, f64::max);
     let l = round_up((n_inf * n_one).sqrt() * (1.0 + 1e-12));
     let cost = round_up(l * b);
@@ -2864,20 +2889,21 @@ fn certify_surface_fit(
     tol_full: f64,
 ) -> Result<CertOutcome> {
     // `extra`: what certifying against a stand-in for the source costs (see `blend_net_cost`).
-    let (orig_prep, extra) = match PreparedSurface::of(k, orig)? {
-        Some(p) => (p, 0.0),
-        None => match blend_net_cost(k, orig, map)? {
-            Some(pe) => pe,
-            None => {
-                if diag() {
-                    eprintln!("[diag]   source surface has no PreparedSurface (definition bound or procedural)");
-                }
-                return Ok(CertOutcome::Uncertifiable);
-            }
-        },
+    let prepared = if let Some(p) = PreparedSurface::of(k, orig)? {
+        Some((p, 0.0))
+    } else {
+        blend_net_cost(k, orig, map)?
+    };
+    let Some((orig_prep, extra)) = prepared else {
+        if diag() {
+            eprintln!(
+                "[diag]   source surface has no PreparedSurface (definition bound or procedural)"
+            );
+        }
+        return Ok(CertOutcome::Uncertifiable);
     };
     let tol = tol_full - extra;
-    if !(tol > 0.0) {
+    if tol.is_nan() || tol <= 0.0 {
         if diag() {
             eprintln!("[diag]   blend net cost {extra:.3e} uses up the tolerance {tol_full:.3e}");
         }
@@ -2937,36 +2963,31 @@ fn certify_surface_fit(
             round.push(work.split_off(work.len().saturating_sub(CERT_GROUP)));
         }
         let one = |k: &Kernel, i: usize| {
-            prove_cells(
-                k,
-                &orig_prep,
-                &fit_prep,
-                map,
-                tol,
-                round[i].clone(),
-                done.hints,
-            )
+            let cells = round
+                .get(i)
+                .cloned()
+                .ok_or_else(|| SolidError::port_invariant(OP, "cells for every proof"))?;
+            prove_cells(k, &orig_prep, &fit_prep, map, tol, cells, done.hints)
         };
         let shared = if round.len() > 1 {
             solidcore_kernel::work_out_beside(k, round.len(), one)
         } else {
             None
         };
-        let ran: Vec<Result<Option<CertRun>>> = match shared {
-            Some(made) => made.into_iter().map(|m| m.take(k)).collect(),
-            None => {
-                // The first that ends the proof ends the round, as below.
-                let mut ran = Vec::with_capacity(round.len());
-                for i in 0..round.len() {
-                    let r = one(k, i);
-                    let ends = !matches!(r, Ok(Some(_)));
-                    ran.push(r);
-                    if ends {
-                        break;
-                    }
+        let ran: Vec<Result<Option<CertRun>>> = if let Some(made) = shared {
+            made.into_iter().map(|m| m.take(k)).collect()
+        } else {
+            // The first that ends the proof ends the round, as below.
+            let mut ran = Vec::with_capacity(round.len());
+            for i in 0..round.len() {
+                let r = one(k, i);
+                let ends = !matches!(r, Ok(Some(_)));
+                ran.push(r);
+                if ends {
+                    break;
                 }
-                ran
             }
+            ran
         };
         let mut left = Vec::new();
         for run in ran {
@@ -3553,14 +3574,15 @@ fn centred_cell_box(
     }
     let c = v3_add(p_mid, v3_add(v3_scale(su, du), v3_scale(sv, dv)));
     let cen = [(c.x.lo, c.x.hi), (c.y.lo, c.y.hi), (c.z.lo, c.z.hi)];
-    std::array::from_fn(|r| {
-        let (lo, hi) = (plain[r].0.max(cen[r].0), plain[r].1.min(cen[r].1));
+    let both = |p: (f64, f64), (lo, hi): (f64, f64)| {
         if lo <= hi && lo.is_finite() && hi.is_finite() {
             (lo, hi)
         } else {
-            plain[r]
+            p
         }
-    })
+    };
+    let ([px, py, pz], [x, y, z]) = (plain, meet(plain, cen));
+    [both(px, x), both(py, y), both(pz, z)]
 }
 
 /// `H(a, b)`: row `r` is `Σ_jk H[r][j][k] a_j b_k`.
@@ -3712,7 +3734,11 @@ fn refit_curve_from(
             let knots = closed_knots(&ts);
             let points = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
             let cpts = interp_dense_curve(&ts, points, &knots, true)?;
-            NurbCurve::new(cpts.into_iter().map(|p| p.to_cpoint()).collect(), 3, knots)?
+            NurbCurve::new(
+                cpts.into_iter().map(FitPoint::to_cpoint).collect(),
+                3,
+                knots,
+            )?
         } else {
             let uk = interp_knot_vector(&ts, deg)?;
             let knt = KnotVector::from_slice(&uk)?;
@@ -3829,7 +3855,7 @@ fn refit_curve_spans(
         }
         let cpts = interp_dense_curve(&ts, rhs, &knots, closed)?
             .into_iter()
-            .map(|p| p.to_cpoint())
+            .map(FitPoint::to_cpoint)
             .collect();
         let nurb = NurbCurve::new(cpts, 3, knots)?;
         let candidate = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)));
@@ -3840,8 +3866,9 @@ fn refit_curve_spans(
         {
             let mut worst = 0.0_f64;
             for w in ts.windows(2) {
+                let &[ta, tb] = w else { continue };
                 for f in [0.25, 0.5, 0.75] {
-                    let t = w[0] + f * (w[1] - w[0]);
+                    let t = ta + f * (tb - ta);
                     let want = map.map_point(k, curve.evaluate_point(k, t)?)?;
                     worst = worst.max((candidate.evaluate_point(k, t)? - want).length());
                 }
@@ -3877,7 +3904,7 @@ fn refit_curve_spans(
             CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_)
                 if m * per * 2 < MAX_CURVE_SPAN_SAMPLES =>
             {
-                per *= 2
+                per *= 2;
             }
             CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => {
                 return Err(SolidError::invalid_input(
@@ -4031,6 +4058,7 @@ fn certify_curve_fit(
 
 /// Diagnostic: a curve's kind, its fitted range and, for a spline, its degree and knots.
 fn curve_summary(c: &Curve, ts: &[f64]) -> String {
+    use std::fmt::Write as _;
     let kind = format!("{:?}", c.kind());
     let head: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
     let mut s = format!(
@@ -4045,7 +4073,7 @@ fn curve_summary(c: &Curve, ts: &[f64]) -> String {
                 .zip(&m)
                 .map(|(x, n)| format!("{x:.5}x{n}"))
                 .collect();
-            s += &format!(" degree {:?} knots [{}]", b.degree(), ks.join(", "));
+            let _ = write!(s, " degree {:?} knots [{}]", b.degree(), ks.join(", "));
         }
     }
     s
@@ -4174,6 +4202,22 @@ fn pulled_into_domain(
     Some(moved)
 }
 
+/// One trim gap to prove.
+#[derive(Clone, Copy)]
+struct GapJob<'a> {
+    f: FaceId,
+    e: EdgeId,
+    edge_curve: &'a Curve,
+    uv_curve: &'a Curve,
+    surface: &'a Surface,
+    interval: Extent1d,
+    eps_e: f64,
+    eps_f: f64,
+    allowed: f64,
+    /// The edge's and face's own tolerances: the gap proof's floor.
+    own: f64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn certify_and_update_tolerances(
     k: &Kernel,
@@ -4200,20 +4244,6 @@ fn certify_and_update_tolerances(
     // Prototype (lattice-deform): the trim-gap proofs only read the body, so they are listed
     // first and, where `parallel`, worked out beside each other on the kernel's workers; the
     // checks then run over the answers in the original order (same first error, same counts).
-    #[derive(Clone, Copy)]
-    struct GapJob<'a> {
-        f: FaceId,
-        e: EdgeId,
-        edge_curve: &'a Curve,
-        uv_curve: &'a Curve,
-        surface: &'a Surface,
-        interval: Extent1d,
-        eps_e: f64,
-        eps_f: f64,
-        allowed: f64,
-        /// The edge's and face's own tolerances: the gap proof's floor.
-        own: f64,
-    }
     let br: &Brep = b;
     let mut jobs: Vec<GapJob<'_>> = Vec::new();
     for &f in rebuild_faces {
@@ -4271,7 +4301,13 @@ fn certify_and_update_tolerances(
         )
     };
     let beside = if parallel && jobs.len() > 1 && !solidcore_kernel::works_alone(k) {
-        solidcore_kernel::work_out_beside(k, jobs.len(), |wk, i| gap_of(wk, &jobs[i]))
+        solidcore_kernel::work_out_beside(k, jobs.len(), |wk, i| {
+            gap_of(
+                wk,
+                jobs.get(i)
+                    .ok_or_else(|| SolidError::port_invariant(OP, "an edgeuse for every gap"))?,
+            )
+        })
     } else {
         None
     };
@@ -4306,7 +4342,7 @@ fn certify_and_update_tolerances(
             let (u0, u1) = (uv_iv.min(), uv_iv.max());
             let (mut worst, mut at) = (0.0_f64, 0.0_f64);
             for i in 0..=400 {
-                let sp = i as f64 / 400.0;
+                let sp = f64::from(i) / 400.0;
                 let c = edge_curve.evaluate_point(k, t0 + (t1 - t0) * sp)?;
                 let uv = uv_curve.evaluate_point(k, u0 + (u1 - u0) * sp)?;
                 let q = surface.evaluate_point(k, Point2::new(uv.x, uv.y))?;
