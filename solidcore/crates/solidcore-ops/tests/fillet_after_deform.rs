@@ -1,11 +1,14 @@
 //! Fillets on bodies a deform has rebuilt: a plate with a round boss, twisted, tapered or
 //! bent, then rounded at the boss's foot.
 #![allow(
+    clippy::disallowed_methods, // angles in degrees, not ops geometry
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing
 )] // test
+
+use std::fmt::Write as _;
 
 use solidcore_ops::bend::{bend_body, BendOptions};
 use solidcore_ops::blend::{blend_ordered, tangent_chain_with, Blend, BlendOptions, Corners};
@@ -84,7 +87,7 @@ fn bend(r: &Record, radius: f64) -> Record {
 fn edge_near(body: &Body, order: &Order, count: usize, p: [f64; 3]) -> usize {
     let gap = |e: usize| {
         let m = body.edge_middle(order, e).unwrap();
-        (0..3).map(|a| (m[a] - p[a]).powi(2)).sum::<f64>()
+        (0..3).map(|a| (m[a] - p[a]) * (m[a] - p[a])).sum::<f64>()
     };
     (0..count)
         .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
@@ -294,14 +297,16 @@ fn matrix() {
                 let plain: Deform = ("plain", Clone::clone);
                 for (name, deform) in std::iter::once(plain).chain(DEFORMS) {
                     let t = std::time::Instant::now();
-                    let d = match std::panic::catch_unwind(|| deform(r)) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            out += &format!("{shape:14} {name:10} DEFORM FAILED\n");
-                            continue;
-                        }
+                    let Ok(d) = std::panic::catch_unwind(|| deform(r)) else {
+                        writeln!(out, "{shape:14} {name:10} DEFORM FAILED").unwrap();
+                        continue;
                     };
-                    out += &format!("{shape:14} {name:10} {:4.1}s", t.elapsed().as_secs_f64());
+                    write!(
+                        out,
+                        "{shape:14} {name:10} {:4.1}s",
+                        t.elapsed().as_secs_f64()
+                    )
+                    .unwrap();
                     let show = |x: Result<Record, String>| {
                         x.map_or_else(
                             |e| {
@@ -321,14 +326,22 @@ fn matrix() {
                         )
                     };
                     for radius in [0.5, 2.0, 6.0] {
-                        out +=
-                            &format!(" A{radius}:{}", show(blended(&d, Blend::Round, *a, radius)));
+                        write!(
+                            out,
+                            " A{radius}:{}",
+                            show(blended(&d, Blend::Round, *a, radius))
+                        )
+                        .unwrap();
                     }
                     for radius in [0.5, 2.0] {
-                        out +=
-                            &format!(" B{radius}:{}", show(blended(&d, Blend::Round, *b, radius)));
+                        write!(
+                            out,
+                            " B{radius}:{}",
+                            show(blended(&d, Blend::Round, *b, radius))
+                        )
+                        .unwrap();
                     }
-                    out += &format!(" cham:{}", show(blended(&d, Blend::Chamfer, *a, 1.0)));
+                    write!(out, " cham:{}", show(blended(&d, Blend::Chamfer, *a, 1.0))).unwrap();
                     let cut = || -> Result<Record, String> {
                         let tool = make_cylinder([5.0, 3.0, -5.0], 3.0, 40.0).unwrap();
                         let c = boolean(
@@ -341,7 +354,7 @@ fn matrix() {
                         c.check_solid().map_err(|e| format!("{e:?}"))?;
                         Ok(c.to_record().unwrap().0)
                     };
-                    out += &format!(" cut:{}", show(cut()));
+                    write!(out, " cut:{}", show(cut())).unwrap();
                     let shell = || -> Result<Record, String> {
                         let (body, order) = Body::from_record(&d, true).unwrap();
                         let open = d
@@ -355,7 +368,7 @@ fn matrix() {
                             .map_err(|e| format!("{e:?}"))?;
                         Ok(body.to_record().unwrap().0)
                     };
-                    out += &format!(" shell:{}\n", show(shell()));
+                    writeln!(out, " shell:{}", show(shell())).unwrap();
                 }
                 print!("{out}");
             });
