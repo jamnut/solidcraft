@@ -10583,6 +10583,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     {
         reads.sketch(doc, *sketch);
     }
+    if let FeatureKind::LatticeBody { curves, .. } = &f.kind {
+        for c in curves.iter().filter(|c| doc.feature(c.sketch.0).is_some_and(|s| s.component != f.component)) {
+            reads.sketch(doc, c.sketch.0);
+        }
+    }
     let taper_direction = match &f.kind {
         FeatureKind::TaperBody { direction: Some(d), .. } => Some(d),
         _ => None,
@@ -34197,8 +34202,10 @@ pub(crate) mod solid_sweep;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
-pub use surface::surface_edge_names;
-pub use surface::{bend_radius, refined_symmetric_uses_half_walls};
+pub use surface::{
+    BendPlaneAt, BendRingAt, bend_direction, bend_plane, bend_radius, bend_ring, bend_ring_box, bend_run, box_along, lattice_guides, lattice_options,
+    longest_side, place_across, placed_axis, plane_turned, refined_symmetric_uses_half_walls, ring_across, surface_edge_names, thinnest_is_second,
+};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -37018,6 +37025,7 @@ fn eval_feature_kind(
         | FeatureKind::BendBody { .. }
         | FeatureKind::TwistBody { .. }
         | FeatureKind::TaperBody { .. }
+        | FeatureKind::LatticeBody { .. }
         | FeatureKind::SurfaceOffset { .. }
         | FeatureKind::SurfaceMidsurface { .. }
         | FeatureKind::SurfaceRuled { .. }

@@ -705,6 +705,8 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
+        || app.dialog.as_ref().is_some_and(|d| crate::deform_handles::owns_pointer(app, proj, d, p))
+        || app.dialog.as_ref().is_some_and(|d| crate::lattice_handles::owns_pointer(app, proj, d, p))
         || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Weld(state) if state.extent_grips.iter().any(|grip| grip.contains(p))))
         || weld_section_at(app, proj, p)
@@ -949,6 +951,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // Loft and Surface Loft: the connectors' dots and the end arrows (#16528).
     if crate::loft_handles::applies(&d) {
         crate::loft_handles::show(app, ui, painter, proj, &mut d);
+    }
+    // Twist, Taper and Bend Body: the handles of the range, angle, scale and bend.
+    if crate::deform_handles::applies(&d) {
+        crate::deform_handles::show(app, ui, painter, proj, &mut d);
+    }
+    // Curve/Lattice Deform: the lattice, its picks and their gizmo.
+    if matches!(d.kind, Kind::LatticeBody(_)) {
+        crate::lattice_handles::show(app, ui, painter, proj, &mut d);
     }
     // Section Analysis: orbit rings turn the plane (its X and Y Angle); the distance arrow and
     // box below then run along the turned normal. While a ring turns, its angle is beside the

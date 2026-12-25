@@ -32,6 +32,7 @@ pub use solidcore_ops::mid_sheet;
 pub use solidcore_ops::morph;
 pub use solidcore_record::step::p21;
 
+pub use solidcore_ops::lattice;
 pub use solidcore_ops::ray_spline;
 pub use solidcore_ops::ray_tensor;
 pub use solidcore_ops::taper;

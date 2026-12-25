@@ -749,6 +749,10 @@ taper_body
     Scale = taper.scale (Unitless)
     Tolerance = taper.tolerance (Length)
   expressions: taper.start, taper.length, taper.scale, taper.tolerance
+lattice_body
+  inputs:
+    Tolerance = lattice.tolerance (Length)
+  expressions: lattice.tolerance
 unstitch
 reverse_normal
 surface_untrim

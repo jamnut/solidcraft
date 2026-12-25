@@ -1334,7 +1334,9 @@ pub(crate) fn rigid_param(s: &Session, p: &Value, cmd: &str, deformed: &[String]
         if out.iter().any(|r| r.body == name) {
             return Err(bad(cmd, format!("`rigid`: `{name}` is listed twice")));
         }
-        let anchor = anchor.map(|a| frame_param(s, a, cmd, "anchor", std::slice::from_ref(&name))).transpose()?;
+        // An anchor as a feature stores it, which an edit that shows no rigid bodies sends back.
+        let stored = |a: &Value| serde_json::from_value::<AlignFrame>(a.clone()).ok();
+        let anchor = anchor.map(|a| stored(a).map_or_else(|| frame_param(s, a, cmd, "anchor", std::slice::from_ref(&name)), Ok)).transpose()?;
         out.push(solidcraft_doc::RigidBody { body: solidcraft_doc::BodyName::from(name), anchor });
     }
     Ok(out)

@@ -326,6 +326,10 @@ twist_body
   remap_bodies: bodies[0]
 taper_body
   remap_bodies: bodies[0]
+lattice_body
+  sketches: [3, 4]
+  remap_refs: curves[0].sketch, curves[1].sketch
+  remap_bodies: bodies[0]
 unstitch
   remap_bodies: body
 reverse_normal

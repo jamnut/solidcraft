@@ -16,14 +16,22 @@ pub struct TwistBodyParams {
     /// The twist axis, a line: X, Y or Z (through the origin), a construction axis by name,
     /// `{origin?, dir}`, a line of a sketch (`{sketch, curve}`), or a straight edge of the model
     /// (`{edge: [x, y, z]}`). The twist runs along its direction.
-    pub axis: RevolveAxis,
+    ///
+    /// Required unless `range` is given.
+    #[serde(default)]
+    pub axis: Option<RevolveAxis>,
     /// Where the twist starts: the distance along the axis from its origin (a sketch line's
     /// first point; default `0 mm`). Not with `zero`.
     #[serde(default)]
     pub start: Option<LengthExpr>,
     /// How far along the axis the twist runs; with `zero`, the length `angle` is turned over
-    /// (the twist turns `angle / length` along the axis).
-    pub length: LengthExpr,
+    /// (the twist turns `angle / length` along the axis). Required unless `range` is given.
+    #[serde(default)]
+    pub length: Option<LengthExpr>,
+    /// The range measured from the bodies' own ends, instead of `start` and `length`: the twist
+    /// then follows the bodies when they change. Not with `zero`.
+    #[serde(default)]
+    pub range: Option<DeformRangeParams>,
     /// The angle the end turns by, right-handed about the axis; past the end the body turns
     /// rigidly by it. With `zero`, the turn over each `length`.
     pub angle: AngleExpr,
@@ -71,6 +79,48 @@ pub struct TwistBodyParams {
     /// Bodies taking part, recorded on the feature.
     #[serde(default)]
     pub participants: Option<StringList>,
+}
+
+/// The part of the bodies a twist or taper runs over, from their own ends along the axis.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DeformRangeParams {
+    /// Instead of `axis`: the direction of an axis through the middle of the bodies' box, in any of
+    /// the forms `axis` takes. With neither, the longest side of the box when the feature is made.
+    #[serde(default)]
+    pub direction: Option<RevolveAxis>,
+    /// How far inside the bodies' first end it starts (default `0 mm`); below zero, before it.
+    #[serde(default)]
+    pub start: Option<LengthExpr>,
+    /// How far inside the bodies' last end it ends (default `0 mm`); below zero, past it.
+    #[serde(default)]
+    pub end: Option<LengthExpr>,
+    /// Moves and tilts the axis through the middle, which it then keeps to when the bodies change.
+    /// Not with `axis`.
+    #[serde(default)]
+    pub placement: Option<AxisPlacementParams>,
+}
+
+/// An axis moved off the middle of the bodies' box and tilted, by the two directions square to it:
+/// for an axis along X they are Y and Z, along Y they are Z and X, along Z they are X and Y.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AxisPlacementParams {
+    /// How far the axis lies from the middle along the first direction (default `0 mm`).
+    #[serde(default)]
+    pub offset_1: Option<LengthExpr>,
+    /// How far along the second (default `0 mm`).
+    #[serde(default)]
+    pub offset_2: Option<LengthExpr>,
+    /// How far along the axis's own direction (default `0 mm`): the point the axis tilts about.
+    #[serde(default)]
+    pub offset_3: Option<LengthExpr>,
+    /// Its turn about the first direction, right-handed (default 0).
+    #[serde(default)]
+    pub tilt_1: Option<AngleExpr>,
+    /// Its turn about the second, made before the first (default 0).
+    #[serde(default)]
+    pub tilt_2: Option<AngleExpr>,
 }
 
 /// How smoothly a twist starts or ends.

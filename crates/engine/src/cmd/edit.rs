@@ -5518,6 +5518,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::living_hinge::COMMANDS)
         .chain(super::solid_sweep::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
+        .chain(super::body_twist::COMMANDS)
+        .chain(super::body_taper::COMMANDS)
+        .chain(super::body_lattice::COMMANDS)
+        .chain(super::body_bend::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
@@ -5525,9 +5529,6 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::surface_boundary::COMMANDS)
         .chain(super::surface_morph::COMMANDS)
         .chain(super::surface_match::COMMANDS)
-        .chain(super::body_bend::COMMANDS)
-        .chain(super::body_twist::COMMANDS)
-        .chain(super::body_taper::COMMANDS)
         .chain(super::net_edits::COMMANDS)
         .any(|candidate| candidate.id == spec.id)
         || matches!(
@@ -5612,6 +5613,36 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("allow_open").or_insert_with(|| json!(true));
+    }
+    // The Bend, Twist and Taper windows show neither the bodies carried rigidly nor a bend's picked
+    // limits: an edit that names none keeps the stored ones. A body now deformed is carried no more,
+    // and limits stay only with a bend that takes them (by its axis, without insets).
+    let carried = match &old.kind {
+        FeatureKind::BendBody { rigid, .. } if cid == "body.bend" => Some(rigid),
+        FeatureKind::TwistBody { rigid, .. } if cid == "body.twist" => Some(rigid),
+        FeatureKind::TaperBody { rigid, .. } if cid == "body.taper" => Some(rigid),
+        _ => None,
+    };
+    if let Some(rigid) = carried.filter(|r| !r.is_empty()) {
+        let deformed = crate::params::string_list(cmd, &params, "bodies")?;
+        let kept: Vec<_> = rigid.iter().filter(|r| !deformed.iter().any(|b| r.body == *b)).collect();
+        if let Some(parameters) = params.as_object_mut() {
+            parameters.entry("rigid").or_insert_with(|| json!(kept));
+        }
+    }
+    let round_axis = ["plane", "range"].iter().all(|key| params.get(*key).is_none_or(Value::is_null));
+    let names_limits = ["first_limit", "second_limit"].iter().any(|key| params.get(*key).is_some());
+    if let FeatureKind::BendBody { first_limit, second_limit, .. } = &old.kind
+        && cid == "body.bend"
+        && round_axis
+        && !names_limits
+        && let Some(parameters) = params.as_object_mut()
+    {
+        for (key, limit) in [("first_limit", first_limit), ("second_limit", second_limit)] {
+            if let Some(limit) = limit {
+                parameters.insert(key.into(), json!(limit));
+            }
+        }
     }
     // A stored length is sent through the command again, which reads a bare number in the
     // design's units; a stored bare number is millimetres, so say so.

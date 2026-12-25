@@ -685,6 +685,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
                     "solid.remove",
                 ],
             },
+            CommandGroup { label: "Deform", ids: &["body.twist", "body.taper", "body.bend", "body.lattice"] },
             CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot"] },
         ],
         _ => &[],
@@ -1895,7 +1896,7 @@ mod tests {
         let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("MODEL", "MODIFY", &specs).unwrap();
         let grouped = grouped_commands("MODEL", "MODIFY", &commands);
-        assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["Edges", "Faces", "Bodies", "Specialise"]);
+        assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["Edges", "Faces", "Bodies", "Deform", "Specialise"]);
         assert_eq!(grouped.len(), commands.len());
         assert_eq!(
             grouped.iter().map(|(_, c)| c.id).collect::<Vec<_>>(),
@@ -1917,6 +1918,10 @@ mod tests {
                 "solid.parting_draft",
                 "solid.scale",
                 "solid.remove",
+                "body.twist",
+                "body.taper",
+                "body.bend",
+                "body.lattice",
                 "sheet.convert",
                 "solid.dogbone",
                 "solid.tab_slot",
