@@ -4,10 +4,10 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::types::{AngleExpr, LengthExpr, RevolveAxis, StringList};
+use super::types::{AngleExpr, GeoRefParam, LengthExpr, RevolveAxis, StringList};
 
 /// Twist bodies about an axis, the turn growing over a length: evenly, eased at either end, or
-/// as a formula in `u` says.
+/// as a formula in `u` says; or steadily about a picked zero (`zero`), over the whole body.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TwistBodyParams {
@@ -18,14 +18,30 @@ pub struct TwistBodyParams {
     /// (`{edge: [x, y, z]}`). The twist runs along its direction.
     pub axis: RevolveAxis,
     /// Where the twist starts: the distance along the axis from its origin (a sketch line's
-    /// first point; default `0 mm`).
+    /// first point; default `0 mm`). Not with `zero`.
     #[serde(default)]
     pub start: Option<LengthExpr>,
-    /// How far along the axis the twist runs.
+    /// How far along the axis the twist runs; with `zero`, the length `angle` is turned over
+    /// (the twist turns `angle / length` along the axis).
     pub length: LengthExpr,
     /// The angle the end turns by, right-handed about the axis; past the end the body turns
-    /// rigidly by it.
+    /// rigidly by it. With `zero`, the turn over each `length`.
     pub angle: AngleExpr,
+    /// Where a steady twist turns by nothing: a flat face or a plane square to the axis, a line
+    /// in such a plane (an edge, a sketch line or an axis), or a point it goes through (a
+    /// vertex, a sketch point, a construction point or `{point: [x, y, z]}`). From there it
+    /// turns by `angle` more for each `length` along the axis, the other way on the other side,
+    /// over the whole body unless limits stop it. Not with `start`, a continuity or `formula`.
+    #[serde(default)]
+    pub zero: Option<GeoRefParam>,
+    /// Where a steady twist stops, picked as `zero` is; past it the body turns rigidly by the
+    /// turn there. One limit stops the side of the zero it is on; two may be in either order.
+    /// Only with `zero`.
+    #[serde(default)]
+    pub first_limit: Option<GeoRefParam>,
+    /// The other place a steady twist stops, as `first_limit`.
+    #[serde(default)]
+    pub second_limit: Option<GeoRefParam>,
     /// Refitting tolerance (length, default `0.005 mm`).
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
