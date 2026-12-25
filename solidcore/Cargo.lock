@@ -554,6 +554,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-lattice"
+version = "0.1.0"
+dependencies = [
+ "cad-geom",
+ "serde_json",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcore-step",
+ "solidcore-tess",
+]
+
+[[package]]
 name = "solidcore-local"
 version = "1.0.1"
 dependencies = [
@@ -606,6 +620,7 @@ dependencies = [
  "solidcore",
  "solidcore-convert",
  "solidcore-failure",
+ "solidcore-lattice",
  "solidcore-nurbs",
  "solidcore-record",
  "solidcore-weld-values",

@@ -472,8 +472,8 @@ mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
     as_surface, bend_body, bend_carry, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted,
-    fill_closed_shells, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance,
-    taper_body, taper_carry, twist_body, twist_carry, unstitch,
+    fill_closed_shells, lattice_body, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch,
+    stitch_at_requested_tolerance, taper_body, taper_carry, twist_body, twist_carry, unstitch,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;

@@ -430,6 +430,20 @@ pub fn bend_body(target: &Body, options: &solidcore_ops::bend::BendOptions) -> R
     deformed_body(record, history, target)
 }
 
+/// `target` deformed by the lattice of points round it `options` describe, through [`solidcore_ops::lattice::lattice_body_with_history`].
+pub fn lattice_body(target: &Body, options: &solidcore_ops::lattice::LatticeOptions) -> Result<Body> {
+    if crate::watch::cancelled() {
+        return Err(crate::watch::cancelled_error("lattice"));
+    }
+    target.require_brep("Lattice")?;
+    let (record, history) = crate::guard("Lattice", || {
+        // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
+        solidcore_ops::lattice::lattice_body_with_history(target.record(), options, solidcore_ops::Contract::Closed)
+            .map_err(|e| KernelError::Failed(format!("Lattice: {e}")))
+    })?;
+    deformed_body(record, history, target)
+}
+
 /// `target` tapered along an axis as `options` say, through [`solidcore_ops::taper::taper_body`].
 pub fn taper_body(target: &Body, options: &solidcore_ops::taper::TaperOptions) -> Result<Body> {
     if crate::watch::cancelled() {

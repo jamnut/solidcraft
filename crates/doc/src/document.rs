@@ -1109,6 +1109,244 @@ pub enum ScaleAbout {
     Pick { at: GeoRef },
 }
 
+/// A point of a [`FeatureKind::LatticeBody`] moved from where it rests: its place along X, Y and Z
+/// from 0, and by how much in millimetres.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct LatticeMove {
+    pub at: [u32; 3],
+    pub by: [f64; 3],
+}
+
+/// A sketch curve that guides a [`FeatureKind::LatticeBody`]: bent at its pivots, it carries the
+/// lattice's points round it before their own moves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct LatticeCurve {
+    pub sketch: SketchId,
+    pub curve: String,
+    /// What it is called in the dialog, unlike the others. Without one it goes by its place.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The curve of the same list it is attached to and rides on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pivots: Vec<LatticePivot>,
+}
+
+/// Where a [`LatticeCurve`] bends, and how.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct LatticePivot {
+    /// Its place along the curve, 0 at the start and 1 at the end. An attached curve starts where it
+    /// is attached.
+    pub at: f64,
+    /// The whole turn, in degrees.
+    pub amount: f64,
+    /// How far the part is twisted round the curve in all, in degrees.
+    #[serde(default, skip_serializing_if = "LatticePivot::no_twist")]
+    pub twist: f64,
+    /// The scale the part reaches at its end, or past a hinge, in the directions of `scaled`.
+    #[serde(default = "LatticePivot::full_size", skip_serializing_if = "LatticePivot::is_full_size")]
+    pub scale: f64,
+    /// What `scale` changes: the length along the curve, the width sideways in the sketch's plane
+    /// and the height up from it, as they are at rest.
+    #[serde(default = "LatticePivot::across", skip_serializing_if = "LatticePivot::is_across")]
+    pub scaled: [bool; 3],
+    /// Which way it bends, in degrees: 0 up from the sketch's plane, 90 sideways in it.
+    #[serde(default)]
+    pub direction: f64,
+    /// A hinge's width in millimetres. Without one the turn grows evenly to the curve's end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hinge: Option<f64>,
+    /// It turns the part towards the curve's start. Without effect on an attached curve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_start: bool,
+}
+
+impl LatticePivot {
+    /// A pivot at `at` that changes nothing yet.
+    pub fn new(at: f64) -> Self {
+        Self { at, amount: 0.0, twist: 0.0, scale: 1.0, scaled: Self::across(), direction: 0.0, hinge: None, to_start: false }
+    }
+
+    /// The scale it reaches along the curve, sideways and up.
+    pub fn scales(&self) -> [f64; 3] {
+        self.scaled.map(|on| if on { self.scale } else { 1.0 })
+    }
+
+    /// Whether it changes nothing.
+    pub fn idle(&self) -> bool {
+        self.amount == 0.0 && self.twist == 0.0 && self.scales() == [1.0; 3]
+    }
+
+    fn full_size() -> f64 {
+        1.0
+    }
+
+    fn across() -> [bool; 3] {
+        [false, true, true]
+    }
+
+    fn no_twist(v: &f64) -> bool {
+        *v == 0.0
+    }
+
+    fn is_full_size(v: &f64) -> bool {
+        *v == 1.0
+    }
+
+    fn is_across(v: &[bool; 3]) -> bool {
+        *v == Self::across()
+    }
+}
+
+/// Points of a [`FeatureKind::LatticeBody`] kept under a name, by their places as in
+/// [`LatticeMove::at`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct LatticeSelection {
+    pub name: String,
+    pub points: Vec<[u32; 3]>,
+}
+
+/// The part of the bodies a twist or taper runs over, measured inwards from where the bodies
+/// themselves start and end along the axis, so it follows them ([`crate::deform_range`]). With
+/// it the feature's own `start` and `length` are not used.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct DeformRange {
+    /// The axis runs through the middle of the bodies' box, and `axis` gives only its direction;
+    /// else `axis` is the line itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub centred: bool,
+    /// From where the bodies start to where the range starts; below zero it starts before them.
+    #[walk(length = "Start inset")]
+    pub start: Expr,
+    /// From where the range ends to where the bodies end.
+    #[walk(length = "End inset")]
+    pub end: Expr,
+    /// With `centred`: the axis moved off the middle and tilted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<AxisPlacement>,
+}
+
+fn no_offset() -> Expr {
+    Expr::from("0 mm")
+}
+
+fn no_tilt() -> Expr {
+    Expr::from("0 deg")
+}
+
+/// Where a twist's or taper's axis runs instead of straight through the middle of the bodies' box:
+/// through a point given from there, tilted about the two directions square to its own
+/// ([`crate::place_across`]), so it
+/// keeps its place on bodies that change ([`crate::placed_axis`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct AxisPlacement {
+    /// How far the axis lies from the middle along the first direction.
+    #[walk(length = "Axis offset 1")]
+    pub offset_1: Expr,
+    /// How far along the second.
+    #[walk(length = "Axis offset 2")]
+    pub offset_2: Expr,
+    /// How far along the axis's own direction: with a tilt, the height it tilts about.
+    #[serde(default = "no_offset")]
+    #[walk(length = "Axis offset 3")]
+    pub offset_3: Expr,
+    /// Its turn about the first direction, at the point the offsets give.
+    #[walk(angle = "Axis tilt 1")]
+    pub tilt_1: Expr,
+    /// Its turn about the second, made before the first.
+    #[walk(angle = "Axis tilt 2")]
+    pub tilt_2: Expr,
+}
+
+/// A bend set by a ring round the bodies, as the dialog made it before [`BendPlane`]; designs saved
+/// with one go on working, and Edit Feature turns it into a plane
+/// ([`FeatureKind::BendBody`], whose `axis` then gives only the ring's direction): a centre line
+/// along that direction through the middle of the bodies' box, worked out from the bodies the bend
+/// takes on every evaluation, so the bend follows them. [`crate::bend_ring`] works out the bend.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct BendRing {
+    /// Where the body stays put, along the centre line from the bodies' middle.
+    #[walk(length = "Bend position")]
+    pub position: Expr,
+    /// How far the bend axis lies from the centre line.
+    #[walk(length = "Axis distance")]
+    pub distance: Expr,
+    /// How far the neutral plane lies from the centre line, towards the axis.
+    #[walk(length = "Neutral plane offset")]
+    pub offset: Expr,
+    /// Which side of the centre line the axis is on, round it from its first cross direction
+    /// ([`crate::ring_across`]).
+    #[walk(angle = "Turn")]
+    pub turn: Expr,
+}
+
+/// A bend set by a neutral plane placed on the bodies ([`FeatureKind::BendBody`], whose `axis` then
+/// gives only the way the plane runs along them): through the middle of the bodies' box, moved and
+/// turned from there, and worked out from the bodies the bend takes on every evaluation, so it
+/// follows them. The point it is moved to stays put. [`crate::bend_plane`] works out the bend.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct BendPlane {
+    /// How far it bends.
+    pub amount: BendAmount,
+    /// Before it is turned the plane faces the second direction across `axis`
+    /// ([`crate::place_across`]), else the first. The bend goes towards the way it faces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub faces_second: bool,
+    /// How far the plane's point lies from the bodies' middle along the first direction.
+    #[serde(default = "no_offset")]
+    #[walk(length = "Plane offset 1")]
+    pub offset_1: Expr,
+    /// How far along the second.
+    #[serde(default = "no_offset")]
+    #[walk(length = "Plane offset 2")]
+    pub offset_2: Expr,
+    /// How far along `axis`.
+    #[serde(default = "no_offset")]
+    #[walk(length = "Plane offset 3")]
+    pub offset_3: Expr,
+    /// Its turn about the first direction, made last.
+    #[serde(default = "no_tilt")]
+    #[walk(angle = "Plane tilt 1")]
+    pub tilt_1: Expr,
+    /// Its turn about the second, made after the third.
+    #[serde(default = "no_tilt")]
+    #[walk(angle = "Plane tilt 2")]
+    pub tilt_2: Expr,
+    /// Its turn about `axis`, made first.
+    #[serde(default = "no_tilt")]
+    #[walk(angle = "Plane tilt 3")]
+    pub tilt_3: Expr,
+}
+
+/// The part of the bodies a bend bends, measured inwards from where they start and end along the
+/// neutral plane, so it follows them. Past either end they run on straight, tangent to the bend.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct BendRange {
+    /// From where the bodies start to where the bend starts.
+    #[walk(length = "Start inset")]
+    pub start: Expr,
+    /// From where the bend ends to where the bodies end.
+    #[walk(length = "End inset")]
+    pub end: Expr,
+}
+
+/// How far a [`BendPlane`] bends; below zero, the other way.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BendAmount {
+    /// The turn from where the bend starts to where it ends, 0 for none: a longer body bends more gently.
+    Angle {
+        #[walk(angle = "Bend angle")]
+        angle: Expr,
+    },
+    /// The neutral plane's radius: a longer body bends further round.
+    Radius {
+        #[walk(length = "Bend radius")]
+        radius: Expr,
+    },
+}
+
 /// The surface whose lengths a bend keeps ([`FeatureKind::BendBody`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -4689,6 +4927,15 @@ pub enum FeatureKind {
         second_limit: Option<GeoRef>,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// The bend's ring; `axis` is then the ring's direction, and `neutral` is not used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ring: Option<BendRing>,
+        /// The bend's plane on the bodies; `axis` is then the way it runs, and `neutral` is not used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placed: Option<BendPlane>,
+        /// Where the bend starts and ends along the bodies; without it, at their ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<BendRange>,
         /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
         /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4739,6 +4986,9 @@ pub enum FeatureKind {
         /// the even twist, `(2*u - 1)^3` a cuff. It may read parameters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         formula: Option<String>,
+        /// The range measured from the bodies' own ends instead of by `start` and `length`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<DeformRange>,
         /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
         /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4775,10 +5025,32 @@ pub enum FeatureKind {
         /// `scale` made there (`expr::twist_law`). It may read parameters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         formula: Option<String>,
+        /// The range measured from the bodies' own ends instead of by `start` and `length`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<DeformRange>,
         /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
         /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rigid: Vec<RigidBody>,
+    },
+    /// Deform bodies by a lattice of points round them (`body.lattice`): `counts`
+    /// points along X, Y and Z fitted round the bodies' own box on every evaluation, so the lattice
+    /// follows them. `moves` are the points moved from where they rest, and the bodies follow the
+    /// points smoothly. Faces and edges are refitted within `tolerance`.
+    LatticeBody {
+        bodies: Vec<BodyName>,
+        counts: [u32; 3],
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        moves: Vec<LatticeMove>,
+        /// Curves that bend the lattice before its points are moved.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        curves: Vec<LatticeCurve>,
+        /// Named groups of points, to pick again when the feature is edited. They do not change
+        /// the shape.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selections: Vec<LatticeSelection>,
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
     },
     /// A surface body trimmed by a plane, a complete bounded sheet (`tool_body`), a face of a
     /// body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
@@ -6745,6 +7017,7 @@ impl FeatureKind {
             FeatureKind::BendBody { .. } => "BendBodyFeature",
             FeatureKind::TwistBody { .. } => "TwistBodyFeature",
             FeatureKind::TaperBody { .. } => "TaperBodyFeature",
+            FeatureKind::LatticeBody { .. } => "LatticeBodyFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
             FeatureKind::SurfaceTrim { .. } => "TrimFeature",
@@ -6874,6 +7147,7 @@ impl FeatureKind {
             FeatureKind::BendBody { .. } => "bend_body",
             FeatureKind::TwistBody { .. } => "twist_body",
             FeatureKind::TaperBody { .. } => "taper_body",
+            FeatureKind::LatticeBody { .. } => "lattice_body",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
             FeatureKind::SurfaceChamfer { .. } => "surface_chamfer",
@@ -7123,6 +7397,7 @@ impl FeatureKind {
             FeatureKind::BendBody { .. } => DefaultFeatureKind::Bend,
             FeatureKind::TwistBody { .. } => DefaultFeatureKind::Twist,
             FeatureKind::TaperBody { .. } => DefaultFeatureKind::Taper,
+            FeatureKind::LatticeBody { .. } => DefaultFeatureKind::Lattice,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
             FeatureKind::SurfaceTrim { .. } => DefaultFeatureKind::Trim,
@@ -7386,6 +7661,7 @@ define_default_feature_kinds!(
     Bend => ("Bend", "feature_name.Bend", Some("cmd.body.bend")),
     Twist => ("Twist", "feature_name.Twist", Some("cmd.body.twist")),
     Taper => ("Taper", "feature_name.Taper", Some("cmd.body.taper")),
+    Lattice => ("Lattice", "feature_name.Lattice", Some("cmd.body.lattice")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),
     Trim => ("Trim", "feature_name.Trim", Some("ui.trim")),

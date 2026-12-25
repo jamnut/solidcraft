@@ -194,6 +194,15 @@ pub enum Target {
     LoftOutline,
     /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
     TsplineCage,
+    /// A guide curve of the Curve/Lattice Deform dialog: Copy and Paste.
+    LatticeCurve {
+        curve: usize,
+    },
+    /// A pivot of such a curve.
+    LatticePivot {
+        curve: usize,
+        pivot: usize,
+    },
     /// A rim marker of a T-spline Fill, in the Opening tool or the cage editor: Corner, Straight,
     /// Remove.
     TsplineRimMark,
@@ -432,6 +441,8 @@ pub enum RenameWhat {
     Selection(String),
     Joint(u64),
     SavedSection(String),
+    /// A guide curve of the open Curve/Lattice Deform dialog, by its place.
+    LatticeCurve(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -893,6 +904,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::TsplineCage => crate::tspline_edit::menu_items(app),
+        Target::LatticeCurve { .. } | Target::LatticePivot { .. } => crate::lattice_clip::menu_items(app, target),
         Target::TsplineRimMark => crate::tspline_rim::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
         Target::JointOrigin { name } => joint_origin_items(app, name),
@@ -3696,6 +3708,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::View(v) => v.clone(),
         RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
+        RenameWhat::LatticeCurve(i) => crate::lattice_clip::curve_name(app, *i),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
     };
     app.menu.rename = Some(Rename { what, text, at, focused: false, inline: false, inline_id: None, session: app.session.uid });
@@ -3715,6 +3728,10 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         return Ok(());
     }
     let result = match &r.what {
+        RenameWhat::LatticeCurve(i) => {
+            crate::lattice_clip::rename(app, *i, &name);
+            Ok(())
+        }
         RenameWhat::Body(old) => {
             // One body goes the way several do: a name another body has becomes the next free
             // `name (2)`, `name (3)`… (#25147, #12341). The command renames the body where it is
@@ -4175,6 +4192,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
         Target::TsplineCage => crate::tspline_edit::active(app),
+        Target::LatticeCurve { .. } | Target::LatticePivot { .. } => crate::lattice_clip::menu_valid(app, target),
         Target::TsplineRimMark => crate::tspline_rim::menu_valid(app),
     };
     if found {

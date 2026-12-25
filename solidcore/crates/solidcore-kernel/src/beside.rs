@@ -415,6 +415,37 @@ pub fn work_out_beside<T: Send>(
     )
 }
 
+/// [`work_out_beside`] whose items may share items of their own through
+/// [`work_out_beside_within`], taken by the threads that have no item of this call left (as
+/// `work_beside_nesting`): for few items of which one may be most of the work.
+pub fn work_out_beside_nesting<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: impl Fn(&Kernel, usize) -> T + Sync,
+) -> Option<Vec<Beside<T>>> {
+    Some(
+        work_beside_nesting(k, n, work)?
+            .into_iter()
+            .map(|(answer, counted)| Beside { answer, counted })
+            .collect(),
+    )
+}
+
+/// [`work_out_beside`] for a call that an item of [`work_out_beside_nesting`] may make (as
+/// `work_beside_within`).
+pub fn work_out_beside_within<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: impl Fn(&Kernel, usize) -> T + Sync,
+) -> Option<Vec<Beside<T>>> {
+    Some(
+        work_beside_within(k, n, work)?
+            .into_iter()
+            .map(|(answer, counted)| Beside { answer, counted })
+            .collect(),
+    )
+}
+
 /// Whether [`work_out_beside`] works nothing out beside each other for `k`
 /// (as `declines`): a caller asks first, before it lists its items.
 pub fn works_alone(k: &Kernel) -> bool {

@@ -145,6 +145,7 @@ pub use solidcore::eval::ray_spline;
 pub use solidcore::eval::ray_tensor;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
+pub mod lattice;
 pub mod record_check;
 pub mod revolve_plane;
 pub mod round_end;

@@ -676,7 +676,8 @@ fn deform_brep_with(
                 .iter()
                 .map(|j| face_surface(j.0))
                 .collect::<Result<_>>()?;
-            solidcore_kernel::work_out_beside(k, fit_jobs.len(), |wk, i| {
+            // One face may be most of the work: threads done with the others help prove its fit.
+            solidcore_kernel::work_out_beside_nesting(k, fit_jobs.len(), |wk, i| {
                 let t = std::time::Instant::now();
                 let (Some((f, domain, _, slack)), Some(surface), Some(map)) =
                     (fit_jobs.get(i), surfaces.get(i), maps.get(i))
@@ -2970,7 +2971,7 @@ fn certify_surface_fit(
             prove_cells(k, &orig_prep, &fit_prep, map, tol, cells, done.hints)
         };
         let shared = if round.len() > 1 {
-            solidcore_kernel::work_out_beside(k, round.len(), one)
+            solidcore_kernel::work_out_beside_within(k, round.len(), one)
         } else {
             None
         };

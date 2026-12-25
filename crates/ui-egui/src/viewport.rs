@@ -246,6 +246,9 @@ pub struct ViewportState {
     /// egui's ordinary `clicked` for the same release so a second on-click cannot finish the
     /// shape (or wipe its Diameter box) when the centre is an existing sketch point (#8899).
     pub(crate) draw_drag_handled: bool,
+    /// Shift, Ctrl or Cmd is held over an open Curve/Lattice Deform: a click picks a point the gizmo covers
+    ///.
+    pub(crate) lattice_adds: bool,
     /// A tool's click moved on the way (#2448): egui takes a press that moves past its
     /// click distance, or is held past its click time, as a drag, so its release is the click.
     /// Held here is where it was pressed: let go within [`DRAW_DRAG_MIN`] of it, the hand drifted
@@ -7419,6 +7422,10 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     if crate::tspline_edit::active(app) {
         return crate::tspline_edit::hit(app, proj, pos).map(|handle| Hit::TsplineMarker { handle }).into_iter().collect();
     }
+    // Curve/Lattice Deform picks its own points.
+    if crate::lattice_handles::active(app) {
+        return crate::lattice_handles::hit(app, proj, pos).map(|handle| Hit::TsplineMarker { handle }).into_iter().collect();
+    }
     if crate::pattern_skip::active(app) {
         let markers = crate::pattern_skip::project(app, proj);
         return crate::selection::nearest_glyph(markers, pos, crate::pattern_skip::MARKER_RADIUS + 3.0)
@@ -13093,7 +13100,9 @@ pub(crate) fn preview_should_roll_back(
     platform: crate::tool_modifiers::Platform,
     manipulator_dragging: bool,
 ) -> bool {
-    app.dialog.as_ref().is_some_and(|d| d.previews())
+    // Curve/Lattice Deform has nothing to pick on the body behind its preview, and Ctrl or Cmd toggles
+    // its points.
+    app.dialog.as_ref().is_some_and(|d| d.previews() && !matches!(d.kind, crate::dialogs::Kind::LatticeBody(_)))
         && app.preview.active
         && crate::tool_modifiers::preview_reselect(app.preferences.preview_reselect_modifier, held, platform, manipulator_dragging)
 }
@@ -14256,7 +14265,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && !last_release_moved_value
         {
-            if crate::sketch_move_ui::anchor_click(app, &proj, p) {
+            if crate::deform_handles::dismiss(app, &proj, p) {
+                // The click puts away the gizmo of Twist's or Taper's axis and picks nothing.
+            } else if crate::sketch_move_ui::anchor_click(app, &proj, p) {
                 // Setting the anchor must never replace the entity selection.
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
@@ -14267,6 +14278,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A note's callout: selected, or edited in place on a double-click.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_weld_symbols::click(app, p, resp.double_clicked()) {
                 // A weld's symbol: its weld selected, or opened in the Weld panel on a double-click.
+            } else if crate::lattice_handles::active(app) {
+                // A point of the lattice; a plain click beside them lets go of the picks.
+                let at = if let Some((Hit::TsplineMarker { handle }, _)) = &cand { vec![*handle] } else { Vec::new() };
+                crate::lattice_handles::apply_picks(app, at, add, allow_toggle);
             } else if crate::tspline_edit::owns_pointer(app, &proj, p) {
                 // A click on a T-spline weight ring's band or a fill's rim marker is the ring's or
                 // the marker's: it picks nothing under it and keeps the cage picks.
@@ -14683,6 +14698,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A rim marker of T-spline Fill's Opening: Corner, Straight, Remove.
             } else if crate::tspline_edit::open_menu(app, p) {
                 // The T-spline cage editor: its menu, on the hovered point, line or square.
+            } else if crate::lattice_clip::open_menu(app, &proj, p) {
+                // A guide curve of the Curve/Lattice Deform dialog: Copy and Paste.
             } else if app.preferences.right_click_confirms {
                 crate::dialogs::right_click(app);
             }
@@ -15959,6 +15976,12 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     if crate::tspline_edit::active(app) {
         let handles = crate::tspline_edit::boxed(app, proj, &bx);
         crate::tspline_edit::apply_picks(app, handles.into_iter(), add, allow_toggle);
+        return;
+    }
+    if crate::lattice_handles::active(app) {
+        let size = egui::Vec2::splat(2.0);
+        let points = crate::lattice_handles::boxed(app, proj, |at| bx.takes_rect(Rect::from_center_size(at, size)));
+        crate::lattice_handles::apply_picks(app, points, add, allow_toggle);
         return;
     }
     if crate::pattern_skip::active(app) {
