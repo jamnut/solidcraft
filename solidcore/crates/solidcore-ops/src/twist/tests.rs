@@ -135,7 +135,9 @@ fn a_round_bar_on_the_axis_twists_onto_itself() {
 }
 
 /// A square bar with its corners rounded about the axis: its round faces stay cylinders,
-/// exactly, before the start and past the end, and the volume is kept.
+/// exactly, before the start, within the twist and past the end, and the volume is kept. Each
+/// corner face spans about 7 degrees, and once twisted a quarter turn about 97, so the twist
+/// leaves room for a seam and the cylinder about the axis is its own image.
 #[test]
 fn a_rounded_square_bar_keeps_its_round_faces() {
     let square = make_box([-3.0, -3.0, -5.0], [6.0, 6.0, 20.0]).unwrap();
@@ -152,8 +154,38 @@ fn a_rounded_square_bar_keeps_its_round_faces() {
         .iter()
         .filter(|f| matches!(f.surface, S::Cylinder { .. }))
         .count();
-    // four round corners, each before and after the twist (within it, they are fitted)
-    assert_eq!(round_faces, 8, "of {} faces", rec.faces.len());
+    // four round corners, each before, within and after the twist
+    assert_eq!(round_faces, 12, "of {} faces", rec.faces.len());
+}
+
+/// A half round bar on the axis, a quarter turn over 10: its round face goes half way round,
+/// and once twisted reaches three quarters of the way round, so within the twist too it stays
+/// a cylinder of radius 3 about the axis, exactly (the twist turns each circle within itself),
+/// as before and past it: one round face in each piece. The flat face across the axis twists
+/// into a helicoid, which is fitted, so the volume is the bar's (pi 9 20 / 2) to the fit's
+/// share.
+#[test]
+fn a_half_round_bar_keeps_its_round_face_a_cylinder() {
+    let round = make_cylinder([0.0, 0.0, -5.0], 3.0, 20.0).unwrap();
+    let half = make_box([-4.0, 0.0, -6.0], [8.0, 4.0, 22.0]).unwrap();
+    let bar = crate::boolean::intersect_copies(&round, &half)
+        .unwrap()
+        .unwrap();
+    let v = std::f64::consts::PI * 9.0 * 20.0 / 2.0;
+    assert!(rel(bar.volume(1e-8).unwrap(), v) < 1e-9);
+    let (r, rec) = twisted(&bar, &quarter_turn_over_10());
+    valid("half round bar", &r);
+    assert!(rel(r.volume(1e-8).unwrap(), v) < 1e-5);
+    let round_faces: Vec<f64> = rec
+        .faces
+        .iter()
+        .filter_map(|f| match f.surface {
+            S::Cylinder { radius, .. } => Some(radius),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(round_faces.len(), 3, "of {} faces", rec.faces.len());
+    assert!(round_faces.iter().all(|r| (r - 3.0).abs() < 1e-12));
 }
 
 /// A twist that starts at the bar's end and runs past its other end splits nothing.

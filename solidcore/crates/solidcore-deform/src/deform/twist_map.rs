@@ -40,6 +40,7 @@ use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::curve_enclosure::NurbsCurve;
 use crate::nurbs::knots::Side;
+use crate::surface::cone::Cone;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 use std::sync::Arc;
 
@@ -53,6 +54,14 @@ const MAX_TURNS: f64 = 1000.0;
 
 /// Samples per side of the grid the exact route checks an image on.
 const EXACT_SAMPLES: u32 = 6;
+
+/// Samples per side of the grid that finds the angles a face on a cylinder about the axis
+/// reaches once twisted ([`TwistMap::coaxial_image`]).
+const COAXIAL_SAMPLES: u32 = 64;
+
+/// The least clearance (radians) between the seam of a coaxial image and the angles its face
+/// reaches, on top of the grid's own spacing.
+const SEAM_CLEARANCE: f64 = 0.1;
 
 /// A plane square to a twist's axis, at its start or its end ([`TwistMap::cut_planes`]):
 /// through `origin`, spanned by the unit `u_axis` and `v_axis`, over `domain` in both.
@@ -835,9 +844,10 @@ impl SpaceMap for TwistMap {
 
     /// Before the start: the surface itself. After the end: the surface turned by the whole
     /// angle. Within: a surface in one slice square to the axis (a flat face across the part)
-    /// turned with it. Anything else is refitted, a surface of revolution about the axis too:
-    /// the twist keeps it as a set, but swings its face round it, past the angles the surface
-    /// is made over, and a face all the way round has its seam edge twisted into a helix.
+    /// turned with it. Anywhere: a cylinder about the axis itself, which the twist keeps as a
+    /// set, as a cylinder whose seam lies where the twisted face does not reach
+    /// ([`TwistMap::coaxial_image`]). Anything else is refitted, a cylinder about the axis
+    /// whose twisted face reaches all the way round too (its seam edge twists into a helix).
     fn exact_surface(
         &self,
         k: &Kernel,
@@ -990,7 +1000,7 @@ impl TwistMap {
         domain: &Extent2d,
     ) -> Result<Option<Surface>> {
         let theta = match self.piece {
-            Piece::Whole => return Ok(None),
+            Piece::Whole => return self.coaxial_image(k, surface, domain),
             Piece::Before if self.start_angle == 0.0 => return Ok(Some(surface.clone())),
             Piece::Before => Some(self.start_angle),
             Piece::After => Some(self.end_angle),
@@ -1015,6 +1025,142 @@ impl TwistMap {
                 return self.checked_turned(k, surface, domain, image);
             }
             return Ok(None);
+        }
+        self.coaxial_image(k, surface, domain)
+    }
+
+    /// The image of a cylinder about the twist's own axis over `domain`: the twist turns each
+    /// of its circles within itself, so the cylinder is its own image and only the face's
+    /// edges move round it (their images are fitted, and the face's trims projected onto
+    /// this). The image is the cylinder over a whole turn from a seam at the middle of the
+    /// widest gap between the angles the twisted face reaches, and over the heights it
+    /// reaches, with margin. `None` when the surface is not such a cylinder, or the twisted
+    /// face leaves no gap wide enough (a face all the way round, or one the twist swings
+    /// round).
+    fn coaxial_image(
+        &self,
+        k: &Kernel,
+        surface: &Surface,
+        domain: &Extent2d,
+    ) -> Result<Option<Surface>> {
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            return Ok(None);
+        };
+        if !cone.is_cylinder() {
+            return Ok(None);
+        }
+        let a = self.col(2);
+        let place = cone.rev.position();
+        let (o, z) = (place.origin(), place.z_axis());
+        let (o, z) = ([o.x, o.y, o.z], [z.x, z.y, z.z]);
+        let along = dot(z, a) / norm(z).max(f64::MIN_POSITIVE);
+        let [ox, oy, oz] = self.local(o);
+        let reach = 1.0 + norm(combine(&[(1.0, o), (-1.0, self.origin)]));
+        if along.abs() < 1.0 - 1e-12 || det::hypot(ox, oy) > 1e-9 * reach {
+            return Ok(None);
+        }
+        let radius = cone.radius(0.0);
+        if !(radius.is_finite() && radius > 0.0) {
+            return Ok(None);
+        }
+        let _ = oz;
+        // The angles (about the axis, in the frame's e1-e2 plane) and heights of the twisted
+        // face's points on a grid over its domain, and the largest step between neighbours.
+        let n = COAXIAL_SAMPLES;
+        let n_s = f64::from(n);
+        let tau = std::f64::consts::TAU;
+        let mut angles: Vec<f64> = Vec::new();
+        let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut step = 0.0_f64;
+        let mut prev_row: Vec<f64> = Vec::new();
+        for i in 0..=n {
+            let mut row = Vec::new();
+            for j in 0..=n {
+                let uv = domain.evaluate(f64::from(i) / n_s, f64::from(j) / n_s);
+                let p = surface.evaluate_point(k, uv)?;
+                let [x, y, zl] = self.local([p.x, p.y, p.z]);
+                let r = det::hypot(x, y);
+                let theta = self.angle_at(zl);
+                if !((r - radius).abs() <= 1e-9 * reach && theta.is_finite()) {
+                    return Ok(None);
+                }
+                let phi = det::atan2(y, x) + theta;
+                // Unwrapped against its neighbours, so a step is the angle between them.
+                let near = |q: f64| {
+                    let d = (phi - q).rem_euclid(tau);
+                    d.min(tau - d)
+                };
+                if let Some(&q) = row.last() {
+                    step = step.max(near(q));
+                }
+                if let Some(&q) = prev_row.get(row.len()) {
+                    step = step.max(near(q));
+                }
+                row.push(phi);
+                angles.push(phi.rem_euclid(tau));
+                z_lo = z_lo.min(zl);
+                z_hi = z_hi.max(zl);
+            }
+            prev_row = row;
+        }
+        angles.sort_by(f64::total_cmp);
+        let (Some(&first), Some(&last)) = (angles.first(), angles.last()) else {
+            return Ok(None);
+        };
+        // The widest gap between angles in turn, the one across 0 included.
+        let (mut gap, mut seam) = (first + tau - last, (last + first + tau) / 2.0);
+        for w in angles.windows(2) {
+            if let &[lo, hi] = w {
+                if hi - lo > gap {
+                    gap = hi - lo;
+                    seam = (lo + hi) / 2.0;
+                }
+            }
+        }
+        // Written so a NaN refuses.
+        let room = gap > 2.0 * (step + SEAM_CLEARANCE) && z_hi >= z_lo;
+        if !room {
+            return Ok(None);
+        }
+        let pad = 0.05 * (z_hi - z_lo) + 1e-6 * reach;
+        let (z0, height) = (z_lo - pad, z_hi - z_lo + 2.0 * pad);
+        let (s, c) = (det::sin(seam), det::cos(seam));
+        let x_axis = combine(&[(c, self.col(0)), (s, self.col(1))]);
+        let y_axis = combine(&[(-s, self.col(0)), (c, self.col(1))]);
+        let origin = combine(&[(1.0, self.origin), (z0, a)]);
+        // The source's normal points out of the axis or into it, wherever on it: so must the
+        // image's, which `inside_out` turns.
+        let side = |s: &Surface, uv: crate::math::Point2| -> Result<f64> {
+            let p = s.evaluate_point(k, uv)?;
+            let nrm = s.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+            let [x, y, _] = self.local([p.x, p.y, p.z]);
+            let radial = combine(&[(x, self.col(0)), (y, self.col(1))]);
+            Ok(dot([nrm.x, nrm.y, nrm.z], radial))
+        };
+        let want = side(surface, domain.evaluate(0.5, 0.5))?;
+        let sided = want.abs() > 0.0;
+        if !sided {
+            return Ok(None);
+        }
+        for inside_out in [false, true] {
+            let mut image = Cone::new_cylinder_bounded(
+                Point3::new(origin[0], origin[1], origin[2]),
+                Vec3::new(x_axis[0], x_axis[1], x_axis[2]),
+                Vec3::new(y_axis[0], y_axis[1], y_axis[2]),
+                radius,
+                0.0,
+                360.0,
+                height,
+                false,
+                inside_out,
+                false,
+            );
+            image.make_nurb(k)?;
+            let image = Surface::from(image);
+            let mid = image.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
+            if side(&image, mid)? * want > 0.0 {
+                return Ok(Some(image));
+            }
         }
         Ok(None)
     }
