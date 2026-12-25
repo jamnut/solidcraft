@@ -4703,12 +4703,29 @@ pub enum FeatureKind {
     TwistBody {
         bodies: Vec<BodyName>,
         axis: AxisRef,
+        /// Where the twist starts, along the axis from its origin; none in a steady twist
+        /// (`zero`), whose start is its first limit or the body's end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Start")]
-        start: Expr,
+        start: Option<Expr>,
+        /// How far the twist runs from its start; in a steady twist (`zero`), the length
+        /// `angle` is turned over, so the twist turns `angle / length` along the axis.
         #[walk(length = "Length")]
         length: Expr,
         #[walk(angle = "Angle")]
         angle: Expr,
+        /// Where a steady twist turns by nothing (`format/pending/twist-body.rs`): a plane or
+        /// flat face square to the axis, a line in such a plane, or a point it goes through,
+        /// as a bend's limits take them. It turns by `angle` more for each `length` from
+        /// there, over the whole body unless limits stop it. None in a twist with a `start`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zero: Option<GeoRef>,
+        /// Where a steady twist stops, each optional and in either order, picked as `zero`
+        /// is; past a limit the body turns rigidly by the turn there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_limit: Option<GeoRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second_limit: Option<GeoRef>,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
         /// How smoothly the twist starts and ends (`format/pending/twist-body.rs`): `g0`, an

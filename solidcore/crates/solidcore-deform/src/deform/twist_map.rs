@@ -26,6 +26,7 @@
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::p2::Curve;
+use crate::deform::bend_map::{Limit, PARALLEL_TO_ROUNDING};
 use crate::deform::law::bounded_sin_cos as sin_cos_certified;
 use crate::deform::law::Law;
 use crate::deform::{
@@ -140,6 +141,87 @@ fn all_finite<'a>(it: impl IntoIterator<Item = &'a (f64, f64)>) -> bool {
         .all(|(lo, hi)| lo.is_finite() && hi.is_finite())
 }
 
+/// Two places along the axis closer than this are one place (mm).
+const SAME_PLACE: f64 = 1e-9;
+
+/// How far along the axis through `origin` along `axis` (measured from `origin`, the way
+/// `axis` points) the plane square to it that `place` gives lies: a plane square to the axis, a
+/// line in such a plane, or a point it goes through ([`Limit`], as a bend's limits take them).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite input, a zero axis, a plane with no normal or
+/// not square to the axis, or a line with no length or not square to it (to rounding,
+/// [`PARALLEL_TO_ROUNDING`]).
+pub fn station(origin: [f64; 3], axis: [f64; 3], place: &Limit) -> Result<f64> {
+    if !finite3(origin) || !finite3(axis) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the twist axis is not finite",
+        ));
+    }
+    let a = unit(axis).ok_or_else(|| SolidError::invalid_input(OP, "the twist axis is zero"))?;
+    let at = match *place {
+        Limit::Plane { origin: o, normal } => {
+            if !finite3(o) || !finite3(normal) {
+                return Err(SolidError::invalid_input(OP, "a twist plane is not finite"));
+            }
+            let n = unit(normal)
+                .ok_or_else(|| SolidError::invalid_input(OP, "a twist plane has no normal"))?;
+            let across = cross(n, a);
+            if dot(across, across) > PARALLEL_TO_ROUNDING * PARALLEL_TO_ROUNDING {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a twist's zero or limit plane must be square to its axis",
+                ));
+            }
+            o
+        }
+        Limit::Line { origin: o, dir } => {
+            if !finite3(o) || !finite3(dir) {
+                return Err(SolidError::invalid_input(OP, "a twist line is not finite"));
+            }
+            let l = unit(dir)
+                .ok_or_else(|| SolidError::invalid_input(OP, "a twist line has no length"))?;
+            if dot(l, a).abs() > PARALLEL_TO_ROUNDING {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a twist's zero or limit line must lie square to its axis",
+                ));
+            }
+            o
+        }
+        Limit::Point { at } => {
+            if !finite3(at) {
+                return Err(SolidError::invalid_input(OP, "a twist point is not finite"));
+            }
+            at
+        }
+    };
+    Ok(dot(combine(&[(1.0, at), (-1.0, origin)]), a))
+}
+
+/// The stretch of the axis through `origin` along `axis` (from `origin`, as [`station`]
+/// measures) that the box `lo`..`hi` spans: its corners' least and greatest stations. A body
+/// inside the box lies within it.
+#[must_use]
+pub fn box_cover(origin: [f64; 3], axis: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> [f64; 2] {
+    let a = unit(axis).unwrap_or([0.0, 0.0, 1.0]);
+    let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for corner in 0..8_u32 {
+        let pick = |d: u32, l: f64, h: f64| if corner >> d & 1 == 0 { l } else { h };
+        let c = [
+            pick(0, lo[0], hi[0]),
+            pick(1, lo[1], hi[1]),
+            pick(2, lo[2], hi[2]),
+        ];
+        let z = dot(combine(&[(1.0, c), (-1.0, origin)]), a);
+        z_lo = z_lo.min(z);
+        z_hi = z_hi.max(z);
+    }
+    [z_lo, z_hi]
+}
+
 impl TwistMap {
     /// The twist about the axis through `origin` along `axis`, starting at `origin` and
     /// turning by `angle` (radians, right-handed about `axis`) over `length` along it.
@@ -245,6 +327,97 @@ impl TwistMap {
             end_angle: angle * f1,
             piece: Piece::Whole,
         })
+    }
+
+    /// The steady twist about the axis through `origin` along `axis`: it turns by nothing at
+    /// the plane square to the axis that `zero` gives, and by `angle` (radians, right-handed
+    /// about `axis`) more for each `per` along the axis from there, the other way on the other
+    /// side. It runs between the planes `limits` give (at most two); a side with no limit runs
+    /// on to `cover`, the stretch of the axis (`[lo, hi]`, measured from `origin`) the
+    /// deformed material spans, so that material is all twisted. Past either end the material
+    /// turns rigidly by the turn there.
+    ///
+    /// One limit is the twist's end on its own side of the zero, so it may not be at the zero;
+    /// two may hold the zero between them or not.
+    ///
+    /// # Errors
+    ///
+    /// As [`TwistMap::new`], and [`SolidError::InvalidInput`] for a `per` not above zero, more
+    /// than two limits, a zero or limit not square to the axis ([`station`]), a single limit at
+    /// the zero, two limits at one place, or a span with no length.
+    pub fn steady(
+        origin: [f64; 3],
+        axis: [f64; 3],
+        zero: &Limit,
+        angle: f64,
+        per: f64,
+        limits: &[Limit],
+        cover: [f64; 2],
+    ) -> Result<Self> {
+        if !(per.is_finite() && per > 0.0 && per < MAX_EXTENT) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the length the twist's angle is turned over must be above zero",
+            ));
+        }
+        if !(angle.is_finite() && cover.iter().all(|c| c.is_finite() && c.abs() < MAX_EXTENT)) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the twist angle is not finite",
+            ));
+        }
+        let z0 = station(origin, axis, zero)?;
+        let at: Vec<f64> = limits
+            .iter()
+            .map(|l| station(origin, axis, l))
+            .collect::<Result<_>>()?;
+        let (lo, hi) = match at.as_slice() {
+            [] => (cover[0].min(cover[1]), cover[0].max(cover[1])),
+            [l] => {
+                if (l - z0).abs() <= SAME_PLACE {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "a single limit cannot be at the twist's zero: it would not say which \
+                         side the twist runs on",
+                    ));
+                }
+                if *l < z0 {
+                    (*l, cover[1].max(z0))
+                } else {
+                    (cover[0].min(z0), *l)
+                }
+            }
+            [a, b] => {
+                if (a - b).abs() <= SAME_PLACE {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "the twist's two limits are at one place",
+                    ));
+                }
+                (a.min(*b), a.max(*b))
+            }
+            _ => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a twist takes at most two limits, one at each end",
+                ))
+            }
+        };
+        let length = hi - lo;
+        if !(length.is_finite() && length > SAME_PLACE) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the twist spans no length: nothing to twist",
+            ));
+        }
+        let a =
+            unit(axis).ok_or_else(|| SolidError::invalid_input(OP, "the twist axis is zero"))?;
+        let start = combine(&[(1.0, origin), (lo, a)]);
+        // The turn at `lo + u L` is `angle (lo + u L - z0) / per`: the even law shifted so it is
+        // nothing at the zero, scaled by the whole span's turn.
+        let whole = angle * length / per;
+        let law = Law::var().plus(Law::constant((lo - z0) / length));
+        Self::with_law(start, axis, length, whole, law)
     }
 
     /// The planes square to the axis where the twist's rate jumps (its start and its end) that

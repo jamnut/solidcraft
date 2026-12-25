@@ -46,6 +46,8 @@ fn twist(r: &Record, deg: f64) -> Record {
         angle: deg.to_radians(),
         profile: law(),
         tolerance: TOL,
+        zero: None,
+        limits: Vec::new(),
     };
     twist_body(r, &o, Contract::Closed).unwrap()
 }
@@ -57,6 +59,8 @@ fn twist_x(r: &Record, deg: f64) -> Record {
         angle: deg.to_radians(),
         profile: law(),
         tolerance: TOL,
+        zero: None,
+        limits: Vec::new(),
     };
     twist_body(r, &o, Contract::Closed).unwrap()
 }

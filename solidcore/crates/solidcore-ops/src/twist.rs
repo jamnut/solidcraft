@@ -7,8 +7,9 @@
 //! [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
+use solidcore::deform::twist_map::{box_cover, station};
 use solidcore::deform::{deform_brep_naming, rigid_carry, DeformOptions, TwistMap};
-pub use solidcore::deform::{Continuity, Law};
+pub use solidcore::deform::{Continuity, Law, Limit};
 use solidcore_record::brep::Brep as Record;
 use solidcore_record::brep::Surface as RecordSurface;
 
@@ -20,17 +21,29 @@ use crate::split::Tool;
 use crate::{Error, Result};
 
 /// Options for [`twist_body`].
+///
+/// Without `zero` the twist starts at `origin`, turns by nothing there and by `angle` at
+/// `length` along the axis, as `profile` says. With `zero` it is steady: it turns by nothing at
+/// `zero` and by `angle` more for each `length` along the axis (`profile` must be the even
+/// law), over the whole body or between `limits` ([`TwistMap::steady`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TwistOptions {
-    /// The point on the axis where the twist starts.
+    /// The point on the axis where the twist starts; with `zero`, any point on the axis.
     pub origin: [f64; 3],
     /// The axis direction; the twist runs from `origin` this way.
     pub axis: [f64; 3],
-    /// How far along the axis the twist runs, in millimetres.
+    /// How far along the axis the twist runs, in millimetres; with `zero`, the length `angle`
+    /// is turned over (the rate is `angle / length`).
     pub length: f64,
     /// The angle the end turns by, in radians, right-handed about `axis` (for the even and
     /// eased laws; a formula's angle at `u` is `angle` times its value there).
     pub angle: f64,
+    /// Where a steady twist turns by nothing: a plane square to the axis, a line in such a
+    /// plane, or a point it goes through. `None` for a twist that starts at `origin`.
+    pub zero: Option<Limit>,
+    /// Where a steady twist stops, at most two (each given as `zero` is); a side with none runs
+    /// on past the body. Only with `zero`.
+    pub limits: Vec<Limit>,
     /// How the angle grows along the twist: a smooth law over `u`, from 0 at the start to 1 at
     /// the end ([`Law::even`] for an even twist, [`Law::eased`] to ease either end, or a
     /// formula).
@@ -70,15 +83,10 @@ pub fn twist_body_with_history(
     if !(options.tolerance.is_finite() && options.tolerance > 0.0) {
         return Err(Error::Argument);
     }
-    let map = TwistMap::with_law(
-        options.origin,
-        options.axis,
-        options.length,
-        options.angle,
-        options.profile.clone(),
-    )
-    .map_err(status)?;
-    let tools = end_tools(target, &map)?;
+    let (body, _) = Body::from_record(target, true)?;
+    let (lo, hi) = body.loose_bounds()?;
+    let map = twist_map(options, box_cover(options.origin, options.axis, lo, hi))?;
+    let tools = end_tools(lo, hi, &map);
     let deform_opts = DeformOptions {
         tolerance: options.tolerance,
         faces: None,
@@ -88,14 +96,44 @@ pub fn twist_body_with_history(
     })
 }
 
-/// The planes to split `target`'s faces at, the start and end planes of the twist that the
-/// body reaches past on both sides ([`TwistMap::cut_planes`]); none when it reaches past
-/// neither.
-fn end_tools(target: &Record, map: &TwistMap) -> Result<Vec<Tool>> {
-    let (body, _) = Body::from_record(target, true)?;
-    let (lo, hi) = body.loose_bounds()?;
-    let tools: Vec<Tool> = map
-        .cut_planes(lo, hi)
+/// The twist `options` say. A steady twist with a side unlimited runs on to `cover` there
+/// (the stretch of the axis, from `options.origin`, the deformed material spans), padded so
+/// its end planes stay clear of that material.
+fn twist_map(options: &TwistOptions, cover: [f64; 2]) -> Result<TwistMap> {
+    let Some(zero) = &options.zero else {
+        if !options.limits.is_empty() {
+            return Err(Error::Argument);
+        }
+        return TwistMap::with_law(
+            options.origin,
+            options.axis,
+            options.length,
+            options.angle,
+            options.profile.clone(),
+        )
+        .map_err(status);
+    };
+    if options.profile != Law::even() {
+        return Err(Error::Argument);
+    }
+    let pad = 1.0 + 1e-3 * (cover[1] - cover[0]).abs();
+    TwistMap::steady(
+        options.origin,
+        options.axis,
+        zero,
+        options.angle,
+        options.length,
+        &options.limits,
+        [cover[0] - pad, cover[1] + pad],
+    )
+    .map_err(status)
+}
+
+/// The planes to split a body's faces at, inside the box `lo`..`hi`: the start and end planes
+/// of the twist that the body reaches past on both sides ([`TwistMap::cut_planes`]); none when
+/// it reaches past neither.
+fn end_tools(lo: [f64; 3], hi: [f64; 3], map: &TwistMap) -> Vec<Tool> {
+    map.cut_planes(lo, hi)
         .into_iter()
         .map(|p| Tool {
             surface: RecordSurface::Plane {
@@ -105,8 +143,7 @@ fn end_tools(target: &Record, map: &TwistMap) -> Result<Vec<Tool>> {
             },
             domain: [p.domain, p.domain],
         })
-        .collect();
-    Ok(tools)
+        .collect()
 }
 
 /// The rigid motion (a row-vector 4×4 matrix, `out = [x y z 1] · m`) that carries a body
@@ -124,14 +161,15 @@ pub fn twist_carry(
     anchor: [f64; 3],
     normal: Option<[f64; 3]>,
 ) -> Result<[[f64; 4]; 4]> {
-    let map = TwistMap::with_law(
-        options.origin,
-        options.axis,
-        options.length,
-        options.angle,
-        options.profile.clone(),
-    )
-    .map_err(status)?;
+    // A steady twist's unlimited sides run past the anchor.
+    let at = options
+        .zero
+        .as_ref()
+        .map(|_| station(options.origin, options.axis, &Limit::Point { at: anchor }))
+        .transpose()
+        .map_err(status)?
+        .unwrap_or(0.0);
+    let map = twist_map(options, [at, at])?;
     crate::session::run("twist::carry", |k| {
         rigid_carry(
             &map,

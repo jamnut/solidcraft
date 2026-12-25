@@ -23,6 +23,8 @@ fn quarter_turn_over_10() -> TwistOptions {
         angle: std::f64::consts::FRAC_PI_2,
         profile: Law::even(),
         tolerance: TOL,
+        zero: None,
+        limits: Vec::new(),
     }
 }
 
@@ -353,9 +355,107 @@ fn a_bar_twists_about_a_tilted_axis_between_slanted_planes() {
         angle: 40_f64.to_radians(),
         profile: Law::even(),
         tolerance: TOL,
+        zero: None,
+        limits: Vec::new(),
     };
     let (r, rec) = twisted(&bar, &options);
     valid("tilted bar", &r);
     assert_eq!(rec.faces.len(), 14);
     assert!(rel(r.volume(1e-8).unwrap(), 16000.0) < 1e-5);
+}
+
+/// A steady twist about a zero: a 4 x 4 bar along z from -5 to 15, turned a quarter turn for
+/// every 20 mm from the plane z = 5, where it turns by nothing. Its sides are not split (the
+/// twist runs past both ends), its volume is kept, and its ends turn by the rate times their
+/// distance from the zero: the top an eighth of a turn one way (its corner (2, 2) to
+/// (0, 2√2)), the bottom an eighth the other way (its corner (2, 2) to (2√2, 0)). Limits at
+/// z = 0 and 10 stop it there, a sixteenth of a turn either way, and past them the bar turns
+/// rigidly by that.
+#[test]
+fn a_steady_twist_turns_by_nothing_at_its_zero() {
+    let bar = make_box([-2.0, -2.0, -5.0], [4.0, 4.0, 20.0]).unwrap();
+    let steady = TwistOptions {
+        origin: [0.0; 3],
+        zero: Some(Limit::Plane {
+            origin: [7.0, -3.0, 5.0],
+            normal: [0.0, 0.0, -2.0],
+        }),
+        length: 20.0,
+        ..quarter_turn_over_10()
+    };
+    let (r, rec) = twisted(&bar, &steady);
+    valid("steady bar", &r);
+    assert!(rel(r.volume(1e-8).unwrap(), 320.0) < 1e-5);
+    assert_eq!(rec.faces.len(), 6);
+    let d = 2.0 * std::f64::consts::SQRT_2;
+    assert!(has_vertex(&rec, [0.0, d, 15.0]), "top");
+    assert!(has_vertex(&rec, [d, 0.0, -5.0]), "bottom");
+
+    // A point on the zero plane names the same zero; a point and a line square to the axis
+    // name the limits.
+    let limited = TwistOptions {
+        zero: Some(Limit::Point {
+            at: [1.0, 1.0, 5.0],
+        }),
+        limits: vec![
+            Limit::Point {
+                at: [0.0, 0.0, 10.0],
+            },
+            Limit::Line {
+                origin: [3.0, 0.0, 0.0],
+                dir: [0.0, 1.0, 0.0],
+            },
+        ],
+        ..steady
+    };
+    let (r, rec) = twisted(&bar, &limited);
+    valid("limited steady bar", &r);
+    assert_eq!(rec.faces.len(), 14);
+    let at = |deg: f64, z: f64| [d * deg.to_radians().cos(), d * deg.to_radians().sin(), z];
+    for z in [10.0, 15.0] {
+        assert!(has_vertex(&rec, at(67.5, z)), "turned on at {z}");
+    }
+    for z in [-5.0, 0.0] {
+        assert!(has_vertex(&rec, at(22.5, z)), "turned back at {z}");
+    }
+}
+
+/// A steady twist refuses a zero plane not square to its axis, a single limit at its zero, a
+/// formula, and limits without a zero.
+#[test]
+fn a_steady_twist_refuses_bad_places() {
+    let bar = make_box([-2.0, -2.0, -5.0], [4.0, 4.0, 20.0]).unwrap();
+    let (rec, _) = bar.to_record().unwrap();
+    let zero = Some(Limit::Point {
+        at: [0.0, 0.0, 5.0],
+    });
+    for options in [
+        TwistOptions {
+            zero: Some(Limit::Plane {
+                origin: [0.0, 0.0, 5.0],
+                normal: [0.0, 1.0, 1.0],
+            }),
+            ..quarter_turn_over_10()
+        },
+        TwistOptions {
+            zero,
+            limits: vec![Limit::Point {
+                at: [4.0, 0.0, 5.0],
+            }],
+            ..quarter_turn_over_10()
+        },
+        TwistOptions {
+            zero,
+            profile: Law::eased(Continuity::Tangent, Continuity::Position),
+            ..quarter_turn_over_10()
+        },
+        TwistOptions {
+            limits: vec![Limit::Point {
+                at: [0.0, 0.0, 5.0],
+            }],
+            ..quarter_turn_over_10()
+        },
+    ] {
+        assert!(twist_body(&rec, &options, Contract::Proved).is_err());
+    }
 }

@@ -194,10 +194,27 @@ pub(crate) fn bend_limits<'a>(
     component: u64,
     limits: impl IntoIterator<Item = &'a crate::construct::GeoRef>,
 ) -> Result<Vec<BendLimitAt>> {
+    deform_places(doc, vals, st, component, "Bend: a limit", limits)
+}
+
+/// [`bend_limits`] for any deformation's picked places (a twist's zero and limits too), its
+/// errors led by `what`.
+///
+/// # Errors
+///
+/// As [`bend_limits`].
+pub(crate) fn deform_places<'a>(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    what: &str,
+    limits: impl IntoIterator<Item = &'a crate::construct::GeoRef>,
+) -> Result<Vec<BendLimitAt>> {
     use crate::construct::{ConstructGeom, GeoRef};
     let ctx = crate::construct::Ctx { doc, vals, st, depth: 0, component };
     let worded = |e: DocError| match e {
-        DocError::Invalid(m) => DocError::Invalid(format!("Bend: a limit: {m}")),
+        DocError::Invalid(m) => DocError::Invalid(format!("{what}: {m}")),
         other => other,
     };
     limits
@@ -1653,8 +1670,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::TwistBody { bodies, axis, start, length, angle, tolerance, continuity, formula, rigid } => {
-            let start = val(vals, start, Kind::Length)?;
+        FeatureKind::TwistBody { bodies, axis, start, length, angle, tolerance, continuity, formula, zero, first_limit, second_limit, rigid } => {
+            let start = match start {
+                Some(e) => val(vals, e, Kind::Length)?,
+                None => 0.0,
+            };
             let len = val(vals, length, Kind::Length)?;
             let ang = val(vals, angle, Kind::Angle)?;
             let tol = val(vals, tolerance, Kind::Length)?;
@@ -1673,23 +1693,44 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if bodies.is_empty() {
                 return Err(DocError::Invalid("Twist: no bodies to twist".into()));
             }
-            let profile = crate::expr::twist_law::twist_profile(vals, continuity, formula.as_deref())?;
+            // A steady twist turns evenly about its zero; its ends lie past the body or at its limits.
+            let profile = match zero {
+                Some(_) => kernel::services::twist::Law::even(),
+                None => crate::expr::twist_law::twist_profile(vals, continuity, formula.as_deref())?,
+            };
+            let zero = match zero {
+                Some(z) => deform_places(doc, vals, st, f.component, "Twist: the zero", [z])?.into_iter().next(),
+                None => None,
+            };
+            let limits = deform_places(doc, vals, st, f.component, "Twist: a limit", [first_limit, second_limit].into_iter().flatten())?;
+            if zero.is_none() && !limits.is_empty() {
+                return Err(DocError::Invalid("Twist: limits stop a steady twist only: pick where it turns by nothing too".into()));
+            }
             // The axis line, in the feature's component frame.
             let (axis_origin, axis_dir) = deform_axis_line(doc, vals, f, st, axis, "Twist")?;
             let first = axis_origin + axis_dir * start;
             let comp_world = doc.component_transform(f.component);
-            let twist_options =
-                |to_body_point: &dyn Fn(Vec3) -> Vec3, to_body_vec: &dyn Fn(Vec3) -> Vec3| -> Result<kernel::services::twist::TwistOptions> {
-                    let (o, a) = (to_body_point(first), to_body_vec(axis_dir));
-                    Ok(kernel::services::twist::TwistOptions {
-                        origin: [o.x, o.y, o.z],
-                        axis: [a.x, a.y, a.z],
-                        length: len,
-                        angle: ang,
-                        profile: profile.clone(),
-                        tolerance: tol,
-                    })
+            let twist_options = |to_body_point: &dyn Fn(Vec3) -> Vec3,
+                                 to_body_vec: &dyn Fn(Vec3) -> Vec3|
+             -> Result<kernel::services::twist::TwistOptions> {
+                let (o, a) = (to_body_point(first), to_body_vec(axis_dir));
+                let arr = |v: Vec3| [v.x, v.y, v.z];
+                let place = |l: &BendLimitAt| match *l {
+                    BendLimitAt::Plane(o, n) => kernel::services::twist::Limit::Plane { origin: arr(to_body_point(o)), normal: arr(to_body_vec(n)) },
+                    BendLimitAt::Line(o, d) => kernel::services::twist::Limit::Line { origin: arr(to_body_point(o)), dir: arr(to_body_vec(d)) },
+                    BendLimitAt::Point(p) => kernel::services::twist::Limit::Point { at: arr(to_body_point(p)) },
                 };
+                Ok(kernel::services::twist::TwistOptions {
+                    origin: arr(o),
+                    axis: arr(a),
+                    length: len,
+                    angle: ang,
+                    profile: profile.clone(),
+                    tolerance: tol,
+                    zero: zero.as_ref().map(place),
+                    limits: limits.iter().map(place).collect(),
+                })
+            };
             carry_rigid(doc, st, f, rigid, bodies, "Twist", twist_options, kernel::twist_carry)?;
             for name in bodies {
                 let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
@@ -1701,16 +1742,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let body_world = doc.model_body_offset(&mb).map(|o| crate::mat_mul(&m, o)).unwrap_or(m);
                 let inv =
                     crate::mat_inverse(&body_world).ok_or_else(|| DocError::Invalid("Twist: the body's placement cannot be inverted".into()))?;
-                let o = crate::apply_point(&inv, crate::apply_point(&comp_world, first));
-                let a = crate::apply_vector(&inv, crate::apply_vector(&comp_world, axis_dir));
-                let opts = kernel::services::twist::TwistOptions {
-                    origin: [o.x, o.y, o.z],
-                    axis: [a.x, a.y, a.z],
-                    length: len,
-                    angle: ang,
-                    profile: profile.clone(),
-                    tolerance: tol,
-                };
+                let to_body_point = |p: Vec3| crate::apply_point(&inv, crate::apply_point(&comp_world, p));
+                let to_body_vec = |v: Vec3| crate::apply_vector(&inv, crate::apply_vector(&comp_world, v));
+                let opts = twist_options(&to_body_point, &to_body_vec)?;
                 let twisted = kernel::twist_body(&mb.body, &opts)?;
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(crate::lineage::Traced::step(twisted, &[&mb.traced()]));
