@@ -117,6 +117,132 @@ pub(super) fn eval_refined_weld(
     Ok(())
 }
 
+/// A bend's axis line and its neutral plane (origin, normal, `true`) or neutral line (origin,
+/// direction, `false`) in component `component`'s frame, as `axis` and `neutral` pick them: a
+/// circle or arc of a sketch gives its own axis, a line of a sketch the line itself.
+pub(crate) fn bend_axis_and_neutral(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    axis: &crate::AxisRef,
+    neutral: &crate::BendNeutral,
+) -> Result<(Vec3, Vec3, (Vec3, Vec3, bool))> {
+    let (axis_origin, axis_dir) = match axis {
+        crate::AxisRef::World { axis } => match axis.to_ascii_uppercase().as_str() {
+            "X" => (Vec3::ZERO, Vec3::X),
+            "Y" => (Vec3::ZERO, Vec3::Y),
+            "Z" => (Vec3::ZERO, Vec3::Z),
+            other => return Err(DocError::Unknown(format!("axis `{other}`"))),
+        },
+        crate::AxisRef::Line { origin, dir } => (point(vals, origin)?, dir.0),
+        crate::AxisRef::Model { geo } => {
+            let state = super::axis_state(doc, st, component, axis)?;
+            crate::construct::model_axis_in(Some(doc), &state, geo, component)?
+        }
+        crate::AxisRef::Construction { feature } => construction_axis_in(Some(doc), st, *feature, component)?,
+        crate::AxisRef::SketchLine { curve, sketch: Some(owner) } => {
+            let solved = super::require_sketch(doc, st, *owner, "sketch")?;
+            let framed = sketch_in_feature_frame(doc, solved, component)?;
+            match super::sketch_round_axis(&framed, curve) {
+                Ok(round) => round,
+                Err(_) => sketch_line_world(&framed, curve)?,
+            }
+        }
+        crate::AxisRef::SketchLine { sketch: None, .. } | crate::AxisRef::SketchAxis { .. } => {
+            return Err(DocError::Invalid(
+                "Bend: the axis must be a world axis, a construction axis, a circle, arc or line of a sketch, a round or straight edge, a round face or a line".into(),
+            ));
+        }
+    };
+    let neutral = match neutral {
+        crate::BendNeutral::Plane { plane } => {
+            let pl = doc.resolve_plane_in(vals, plane, 0, component, Some(st))?;
+            (pl.origin, pl.normal(), true)
+        }
+        crate::BendNeutral::SketchLine { sketch, curve } => {
+            let solved = super::require_sketch(doc, st, *sketch, "sketch")?;
+            let (o, d) = sketch_line_world(&sketch_in_feature_frame(doc, solved, component)?, curve)?;
+            (o, d, false)
+        }
+    };
+    Ok((axis_origin, axis_dir, neutral))
+}
+
+/// Where a bend's limit is ([`FeatureKind::BendBody`]'s `first_limit` and `second_limit`), in
+/// component `component`'s
+/// frame: a plane (origin, normal), a line (origin, direction) or a point, as the kernel takes
+/// them ([`kernel::services::bend::Limit`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BendLimitAt {
+    Plane(Vec3, Vec3),
+    Line(Vec3, Vec3),
+    Point(Vec3),
+}
+
+/// The bend limits `limits` as they stand in the model `st`: a planar face or a plane sets the
+/// limit's plane, an edge, sketch line or axis a line in it, anything else a point it goes
+/// through.
+///
+/// # Errors
+///
+/// A pick that cannot be found, or a face that is not flat.
+pub(crate) fn bend_limits<'a>(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    limits: impl IntoIterator<Item = &'a crate::construct::GeoRef>,
+) -> Result<Vec<BendLimitAt>> {
+    use crate::construct::{ConstructGeom, GeoRef};
+    let ctx = crate::construct::Ctx { doc, vals, st, depth: 0, component };
+    let worded = |e: DocError| match e {
+        DocError::Invalid(m) => DocError::Invalid(format!("Bend: a limit: {m}")),
+        other => other,
+    };
+    limits
+        .into_iter()
+        .map(|g| {
+            Ok(match g {
+                GeoRef::Plane { .. } | GeoRef::Face { .. } | GeoRef::SketchPlane { .. } => {
+                    let pl = crate::construct::plane(&ctx, g).map_err(worded)?;
+                    BendLimitAt::Plane(pl.origin, pl.normal())
+                }
+                GeoRef::Edge { .. } | GeoRef::SketchCurve { .. } | GeoRef::World { .. } | GeoRef::Axis { .. } => {
+                    let (o, d) = crate::construct::line(&ctx, g).map_err(worded)?;
+                    BendLimitAt::Line(o, d)
+                }
+                GeoRef::Datum { datum } => match crate::construct::resolve_datum_in(doc, datum, component)? {
+                    ConstructGeom::Plane(pl) => BendLimitAt::Plane(pl.origin, pl.normal()),
+                    ConstructGeom::Axis { origin, dir } => BendLimitAt::Line(origin, dir),
+                    ConstructGeom::Point(p) => BendLimitAt::Point(p),
+                },
+                _ => BendLimitAt::Point(crate::construct::point(&ctx, g).map_err(worded)?),
+            })
+        })
+        .collect()
+}
+
+/// The neutral radius of a bend round `axis` keeping lengths on `neutral` in component
+/// `component`, as the model `st` stands: the axis's distance from the neutral plane. The
+/// refusal a bend would meet when the plane is not parallel to the axis or holds it.
+///
+/// # Errors
+///
+/// A pick that cannot be found, or the kernel's refusal of the axis and plane.
+pub fn bend_radius(doc: &Document, st: &ModelState, component: u64, axis: &crate::AxisRef, neutral: &crate::BendNeutral) -> Result<f64> {
+    let (vals, _) = doc.param_values();
+    let (o, d, n) = bend_axis_and_neutral(doc, &vals, st, component, axis, neutral)?;
+    let surface = if n.2 {
+        kernel::services::bend::Neutral::Plane { origin: [n.0.x, n.0.y, n.0.z], normal: [n.1.x, n.1.y, n.1.z] }
+    } else {
+        kernel::services::bend::Neutral::Line { origin: [n.0.x, n.0.y, n.0.z], dir: [n.1.x, n.1.y, n.1.z] }
+    };
+    kernel::services::bend::BendOptions::round_axis([o.x, o.y, o.z], [d.x, d.y, d.z], surface, 1.0)
+        .map(|opts| opts.radius)
+        .map_err(|e| DocError::Invalid(format!("Bend: {e}")))
+}
+
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points, shown_pick } => {
@@ -1464,6 +1590,206 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
+        FeatureKind::BendBody { bodies, axis, neutral, first_limit, second_limit, tolerance, rigid } => {
+            let tol = val(vals, tolerance, Kind::Length)?;
+            if !(tol.is_finite() && tol > 0.0) {
+                return Err(DocError::Invalid("Bend: the tolerance must be above zero".into()));
+            }
+            if bodies.is_empty() {
+                return Err(DocError::Invalid("Bend: no bodies to bend".into()));
+            }
+            let Some(neutral) = neutral else {
+                return Err(DocError::Invalid(
+                    "Bend: this bend was saved before the axis set the radius: pick its axis line and neutral plane again".into(),
+                ));
+            };
+            let (axis_origin, axis_dir, neutral) = bend_axis_and_neutral(doc, vals, st, f.component, axis, neutral)?;
+            let limits = bend_limits(doc, vals, st, f.component, [first_limit, second_limit].into_iter().flatten())?;
+            let comp_world = doc.component_transform(f.component);
+            // The bend's options in a body's own frame, from the maps of a point and a direction
+            // out of this feature's component frame into it.
+            let bend_options = |to_body_point: &dyn Fn(Vec3) -> Vec3,
+                                to_body_vec: &dyn Fn(Vec3) -> Vec3|
+             -> Result<kernel::services::bend::BendOptions> {
+                let (ao, ad) = (to_body_point(axis_origin), to_body_vec(axis_dir));
+                let (no, nv) = (to_body_point(neutral.0), to_body_vec(neutral.1));
+                let surface = if neutral.2 {
+                    kernel::services::bend::Neutral::Plane { origin: [no.x, no.y, no.z], normal: [nv.x, nv.y, nv.z] }
+                } else {
+                    kernel::services::bend::Neutral::Line { origin: [no.x, no.y, no.z], dir: [nv.x, nv.y, nv.z] }
+                };
+                let mut opts = kernel::services::bend::BendOptions::round_axis([ao.x, ao.y, ao.z], [ad.x, ad.y, ad.z], surface, tol)
+                    .map_err(|e| DocError::Invalid(format!("Bend: {e}")))?;
+                let arr = |v: Vec3| [v.x, v.y, v.z];
+                opts.limits = limits
+                    .iter()
+                    .map(|l| match *l {
+                        BendLimitAt::Plane(o, n) => {
+                            kernel::services::bend::Limit::Plane { origin: arr(to_body_point(o)), normal: arr(to_body_vec(n)) }
+                        }
+                        BendLimitAt::Line(o, d) => kernel::services::bend::Limit::Line { origin: arr(to_body_point(o)), dir: arr(to_body_vec(d)) },
+                        BendLimitAt::Point(p) => kernel::services::bend::Limit::Point { at: arr(to_body_point(p)) },
+                    })
+                    .collect();
+                Ok(opts)
+            };
+            carry_rigid(doc, st, f, rigid, bodies, "Bend", bend_options, kernel::bend_carry)?;
+            for name in bodies {
+                let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                let Some(mb) = st.bodies.get(i).cloned() else {
+                    return Err(DocError::Invalid("body".into()));
+                };
+                // The axis and the neutral plane in the body's own frame.
+                let m = doc.component_transform(doc.model_body_component(&mb));
+                let body_world = doc.model_body_offset(&mb).map(|o| crate::mat_mul(&m, o)).unwrap_or(m);
+                let inv = crate::mat_inverse(&body_world).ok_or_else(|| DocError::Invalid("Bend: the body's placement cannot be inverted".into()))?;
+                let to_body_point = |p: Vec3| crate::apply_point(&inv, crate::apply_point(&comp_world, p));
+                let to_body_vec = |v: Vec3| crate::apply_vector(&inv, crate::apply_vector(&comp_world, v));
+                let opts = bend_options(&to_body_point, &to_body_vec)?;
+                let bent = kernel::bend_body(&mb.body, &opts)?;
+                if let Some(slot) = st.bodies.get_mut(i) {
+                    *slot = mb.remade(crate::lineage::Traced::step(bent, &[&mb.traced()]));
+                }
+            }
+            Ok(())
+        }
+        FeatureKind::TwistBody { bodies, axis, start, length, angle, tolerance, continuity, formula, rigid } => {
+            let start = val(vals, start, Kind::Length)?;
+            let len = val(vals, length, Kind::Length)?;
+            let ang = val(vals, angle, Kind::Angle)?;
+            let tol = val(vals, tolerance, Kind::Length)?;
+            if !start.is_finite() {
+                return Err(DocError::Invalid("Twist: the start must be a finite distance".into()));
+            }
+            if !(len.is_finite() && len > 0.0) {
+                return Err(DocError::Invalid("Twist: the length must be above zero".into()));
+            }
+            if !ang.is_finite() {
+                return Err(DocError::Invalid("Twist: the angle must be finite".into()));
+            }
+            if !(tol.is_finite() && tol > 0.0) {
+                return Err(DocError::Invalid("Twist: the tolerance must be above zero".into()));
+            }
+            if bodies.is_empty() {
+                return Err(DocError::Invalid("Twist: no bodies to twist".into()));
+            }
+            let profile = crate::expr::twist_law::twist_profile(vals, continuity, formula.as_deref())?;
+            // The axis line, in the feature's component frame.
+            let (axis_origin, axis_dir) = deform_axis_line(doc, vals, f, st, axis, "Twist")?;
+            let first = axis_origin + axis_dir * start;
+            let comp_world = doc.component_transform(f.component);
+            let twist_options =
+                |to_body_point: &dyn Fn(Vec3) -> Vec3, to_body_vec: &dyn Fn(Vec3) -> Vec3| -> Result<kernel::services::twist::TwistOptions> {
+                    let (o, a) = (to_body_point(first), to_body_vec(axis_dir));
+                    Ok(kernel::services::twist::TwistOptions {
+                        origin: [o.x, o.y, o.z],
+                        axis: [a.x, a.y, a.z],
+                        length: len,
+                        angle: ang,
+                        profile: profile.clone(),
+                        tolerance: tol,
+                    })
+                };
+            carry_rigid(doc, st, f, rigid, bodies, "Twist", twist_options, kernel::twist_carry)?;
+            for name in bodies {
+                let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                let Some(mb) = st.bodies.get(i).cloned() else {
+                    return Err(DocError::Invalid("body".into()));
+                };
+                // The axis in the body's own frame.
+                let m = doc.component_transform(doc.model_body_component(&mb));
+                let body_world = doc.model_body_offset(&mb).map(|o| crate::mat_mul(&m, o)).unwrap_or(m);
+                let inv =
+                    crate::mat_inverse(&body_world).ok_or_else(|| DocError::Invalid("Twist: the body's placement cannot be inverted".into()))?;
+                let o = crate::apply_point(&inv, crate::apply_point(&comp_world, first));
+                let a = crate::apply_vector(&inv, crate::apply_vector(&comp_world, axis_dir));
+                let opts = kernel::services::twist::TwistOptions {
+                    origin: [o.x, o.y, o.z],
+                    axis: [a.x, a.y, a.z],
+                    length: len,
+                    angle: ang,
+                    profile: profile.clone(),
+                    tolerance: tol,
+                };
+                let twisted = kernel::twist_body(&mb.body, &opts)?;
+                if let Some(slot) = st.bodies.get_mut(i) {
+                    *slot = mb.remade(crate::lineage::Traced::step(twisted, &[&mb.traced()]));
+                }
+            }
+            Ok(())
+        }
+        FeatureKind::TaperBody { bodies, axis, start, length, scale, tolerance, direction, continuity, formula, rigid } => {
+            let start = val(vals, start, Kind::Length)?;
+            let len = val(vals, length, Kind::Length)?;
+            let scale = val(vals, scale, Kind::Unitless)?;
+            let tol = val(vals, tolerance, Kind::Length)?;
+            if !start.is_finite() {
+                return Err(DocError::Invalid("Taper: the start must be a finite distance".into()));
+            }
+            if !(len.is_finite() && len > 0.0) {
+                return Err(DocError::Invalid("Taper: the length must be above zero".into()));
+            }
+            if !(scale.is_finite() && scale > 0.0) {
+                return Err(DocError::Invalid("Taper: the scale must be above zero".into()));
+            }
+            if !(tol.is_finite() && tol > 0.0) {
+                return Err(DocError::Invalid("Taper: the tolerance must be above zero".into()));
+            }
+            if bodies.is_empty() {
+                return Err(DocError::Invalid("Taper: no bodies to taper".into()));
+            }
+            let profile = crate::expr::twist_law::taper_profile(vals, continuity, formula.as_deref())?;
+            // The axis line and the wedge's direction, in the feature's component frame.
+            let (axis_origin, axis_dir) = deform_axis_line(doc, vals, f, st, axis, "Taper")?;
+            let across = match direction {
+                Some(d) => Some(deform_axis_line(doc, vals, f, st, d, "Taper")?.1),
+                None => None,
+            };
+            let first = axis_origin + axis_dir * start;
+            let comp_world = doc.component_transform(f.component);
+            let taper_options =
+                |to_body_point: &dyn Fn(Vec3) -> Vec3, to_body_vec: &dyn Fn(Vec3) -> Vec3| -> Result<kernel::services::taper::TaperOptions> {
+                    let (o, a) = (to_body_point(first), to_body_vec(axis_dir));
+                    Ok(kernel::services::taper::TaperOptions {
+                        origin: [o.x, o.y, o.z],
+                        axis: [a.x, a.y, a.z],
+                        direction: across.map(to_body_vec).map(|d| [d.x, d.y, d.z]),
+                        length: len,
+                        scale,
+                        profile: profile.clone(),
+                        tolerance: tol,
+                    })
+                };
+            carry_rigid(doc, st, f, rigid, bodies, "Taper", taper_options, kernel::taper_carry)?;
+            for name in bodies {
+                let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                let Some(mb) = st.bodies.get(i).cloned() else {
+                    return Err(DocError::Invalid("body".into()));
+                };
+                // The axis in the body's own frame.
+                let m = doc.component_transform(doc.model_body_component(&mb));
+                let body_world = doc.model_body_offset(&mb).map(|o| crate::mat_mul(&m, o)).unwrap_or(m);
+                let inv =
+                    crate::mat_inverse(&body_world).ok_or_else(|| DocError::Invalid("Taper: the body's placement cannot be inverted".into()))?;
+                let o = crate::apply_point(&inv, crate::apply_point(&comp_world, first));
+                let a = crate::apply_vector(&inv, crate::apply_vector(&comp_world, axis_dir));
+                let d = across.map(|d| crate::apply_vector(&inv, crate::apply_vector(&comp_world, d))).map(|d| [d.x, d.y, d.z]);
+                let opts = kernel::services::taper::TaperOptions {
+                    origin: [o.x, o.y, o.z],
+                    axis: [a.x, a.y, a.z],
+                    direction: d,
+                    length: len,
+                    scale,
+                    profile: profile.clone(),
+                    tolerance: tol,
+                };
+                let tapered = kernel::taper_body(&mb.body, &opts)?;
+                if let Some(slot) = st.bodies.get_mut(i) {
+                    *slot = mb.remade(crate::lineage::Traced::step(tapered, &[&mb.traced()]));
+                }
+            }
+            Ok(())
+        }
         FeatureKind::SurfaceMidsurface {
             body,
             faces,
@@ -1645,6 +1971,43 @@ const SHEET_REACH_GROWTH: f64 = 8.0;
 /// `whole_curves` each run of spans of one spline or ellipse is one wall, as Extrude's solid walls
 /// are (#11687): a fit spline through five points made four faces, each joint between two an
 /// edge. A Surface Extrude saved before keeps a wall per span, so its stored face names resolve.
+/// The line `axis` names for a deform feature (`feature`, for messages), as its origin and unit
+/// direction in `f`'s component frame.
+fn deform_axis_line(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    axis: &crate::AxisRef,
+    feature: &str,
+) -> Result<(Vec3, Vec3)> {
+    let (origin, dir) = match axis {
+        crate::AxisRef::World { axis } => match axis.to_ascii_uppercase().as_str() {
+            "X" => (Vec3::ZERO, Vec3::X),
+            "Y" => (Vec3::ZERO, Vec3::Y),
+            "Z" => (Vec3::ZERO, Vec3::Z),
+            other => return Err(DocError::Unknown(format!("axis `{other}`"))),
+        },
+        crate::AxisRef::Line { origin, dir } => (point(vals, origin)?, dir.0),
+        crate::AxisRef::Model { geo } => {
+            let state = super::axis_state(doc, st, f.component, axis)?;
+            crate::construct::model_axis_in(Some(doc), &state, geo, f.component)?
+        }
+        crate::AxisRef::Construction { feature } => construction_axis_in(Some(doc), st, *feature, f.component)?,
+        crate::AxisRef::SketchLine { curve, sketch: Some(owner) } => {
+            let solved = super::require_sketch(doc, st, *owner, "sketch")?;
+            sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)?
+        }
+        crate::AxisRef::SketchLine { sketch: None, .. } | crate::AxisRef::SketchAxis { .. } => {
+            return Err(DocError::Invalid(format!(
+                "{feature}: the axis must be a world axis, a construction axis, a line of a sketch, an edge of the model or a line"
+            )));
+        }
+    };
+    let dir = crate::unit_direction(dir).ok_or_else(|| DocError::Invalid(format!("{feature}: the axis has no direction")))?;
+    Ok((origin, dir))
+}
+
 pub(super) fn sheet_walls(ss: &SolvedSketch, chains: &[Vec<Seg2>], a: f64, b: f64, whole_curves: bool) -> Result<kernel::Body> {
     if !whole_curves {
         return Ok(kernel::extrude_sheet(&ss.plane, chains, a, b)?);
@@ -3421,6 +3784,67 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
         ),
         _ => None,
     }
+}
+
+/// Carries the rigid bodies of a deform feature `f` (`what`, for messages: Bend, Twist, Taper)
+/// along without deforming them ([`crate::RigidBody`]): each is moved and turned as the
+/// deformation moves and turns space at its anchor, and keeps its shape and size. `deformed`
+/// are the feature's deformed bodies, which a rigid body may not be one of. `options` builds the
+/// deformation's options in a body's own frame from the maps of a point and of a direction out
+/// of `f`'s component frame into it; `carry` is the kernel's rigid motion for those options (a
+/// row-vector matrix in the body's frame). Anchors are found before anything moves.
+#[allow(clippy::too_many_arguments)]
+fn carry_rigid<O>(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    rigid: &[crate::RigidBody],
+    deformed: &[crate::BodyName],
+    what: &str,
+    options: impl Fn(&dyn Fn(Vec3) -> Vec3, &dyn Fn(Vec3) -> Vec3) -> Result<O>,
+    carry: impl Fn(&O, [f64; 3], Option<[f64; 3]>) -> kernel::Result<crate::Mat>,
+) -> Result<()> {
+    let comp_world = doc.component_transform(f.component);
+    // Where each is followed, in the feature's component frame, before any body moves.
+    let mut anchors = Vec::with_capacity(rigid.len());
+    for r in rigid {
+        if deformed.contains(&r.body) {
+            return Err(DocError::Invalid(format!("{what}: `{}` is both deformed and rigid: list it once", r.body)));
+        }
+        if rigid.iter().filter(|o| o.body == r.body).count() > 1 {
+            return Err(DocError::Invalid(format!("{what}: `{}` is listed as rigid twice", r.body)));
+        }
+        anchors.push(r.anchor.as_ref().map(|a| a.resolve(doc, st)).transpose()?);
+    }
+    for (r, anchor) in rigid.iter().zip(anchors) {
+        let i = st.bodies.iter().position(|b| b.name == r.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", r.body)))?;
+        let Some(mb) = st.bodies.get(i).cloned() else {
+            return Err(DocError::Invalid("body".into()));
+        };
+        // The deformation in the body's own frame, as its deformed bodies get it.
+        let m = doc.component_transform(doc.model_body_component(&mb));
+        let body_world = doc.model_body_offset(&mb).map(|o| crate::mat_mul(&m, o)).unwrap_or(m);
+        let inv = crate::mat_inverse(&body_world).ok_or_else(|| DocError::Invalid(format!("{what}: the body's placement cannot be inverted")))?;
+        let to_body_point = |p: Vec3| crate::apply_point(&inv, crate::apply_point(&comp_world, p));
+        let to_body_vec = |v: Vec3| crate::apply_vector(&inv, crate::apply_vector(&comp_world, v));
+        let opts = options(&to_body_point, &to_body_vec)?;
+        let arr = |v: Vec3| [v.x, v.y, v.z];
+        let (at, normal) = match anchor {
+            Some((o, z)) => (arr(to_body_point(o)), Some(arr(to_body_vec(z)))),
+            // No anchor: the body's centre of mass, already in its own frame.
+            None => {
+                let c = kernel::measure_mass(&mb.body)?.centroid;
+                ([c.x, c.y, c.z], None)
+            }
+        };
+        let motion = carry(&opts, at, normal)?;
+        let moved = kernel::transform_matrix(&mb.body, motion)?;
+        if let Some(slot) = st.bodies.get_mut(i) {
+            // A rigid move keeps each face's identity, as Move and Align do.
+            *slot = mb.remade(crate::lineage::Traced::step(moved, &[&mb.traced()]));
+        }
+    }
+    Ok(())
 }
 
 /// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,

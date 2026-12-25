@@ -2175,6 +2175,57 @@ impl JsonSchema for PlaneOrFace {
     }
 }
 
+/// A bend's `neutral`, as `body_bend` reads it: a line of a sketch `{curve, sketch}` (the plane
+/// through it along the bend axis), else a [`PlaneOrFace`]. Kept as given, for the handler, which
+/// checks that the sketch and its line exist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BendNeutral(pub Value);
+
+impl<'de> Deserialize<'de> for BendNeutral {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let Some(curve) = v.get("curve") else {
+            return PlaneOrFace::deserialize(v).map(|plane| BendNeutral(plane.0)).map_err(D::Error::custom);
+        };
+        if !curve.as_str().is_some_and(|c| !c.trim().is_empty()) {
+            return Err(D::Error::custom(whole("`neutral.curve` must be a sketch line id")));
+        }
+        match v.get("sketch") {
+            Some(Value::Number(n)) if n.as_u64().is_some() => {}
+            Some(Value::String(name)) if !name.trim().is_empty() => {}
+            _ => return Err(D::Error::custom(whole("`neutral.sketch` must be the line's sketch, by id or name"))),
+        }
+        match v.as_object().map(|o| o.len()) {
+            Some(2) => Ok(BendNeutral(v)),
+            _ => Err(D::Error::custom(whole("a sketch line is {\"curve\": id, \"sketch\": id or name} alone"))),
+        }
+    }
+}
+
+impl JsonSchema for BendNeutral {
+    fn schema_name() -> Cow<'static, str> {
+        "BendNeutral".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let plane_or_face = generator.subschema_for::<PlaneOrFace>();
+        json_schema!({
+            "description": "The neutral plane, parallel to the bend axis: a plane or planar face, as PlaneOrFace, or a line of a sketch {\"curve\": id, \"sketch\": id or name}: the plane through the line along the bend axis, which it follows as the sketch changes.",
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "curve": {"type": "string", "minLength": 1},
+                        "sketch": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": u64::MAX}, {"type": "string", "minLength": 1}]}
+                    },
+                    "required": ["curve", "sketch"],
+                    "additionalProperties": false
+                },
+                {"anyOf": [plane_or_face], "not": {"type": "object", "required": ["curve"]}}
+            ]
+        })
+    }
+}
+
 /// Offset Plane's `base`, as `features::plane_offset` reads it: a sketch `{sketch: id or name}`,
 /// whose plane it is parallel to, else a [`PlaneOrFace`]. Kept as given, for the handler, which
 /// checks that the sketch exists.

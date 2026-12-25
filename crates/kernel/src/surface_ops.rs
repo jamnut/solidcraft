@@ -53,6 +53,69 @@ fn held_one(
     held_as(&[body], what, check, |k, held| ask(k, *held.first()?), |made| adopt::made_from(made, body))
 }
 
+/// `target` bent round an axis as `options` say ([`adapter::bend_body`]).
+///
+/// # Errors
+/// The run was cancelled, or the kernel's refusal (a bend tighter than the part, a part a full
+/// turn long, a fit it cannot certify within the tolerance).
+pub fn bend_body(target: &Body, options: &adapter::services::bend::BendOptions) -> Result<Body> {
+    if adapter::watch::cancelled() {
+        return Err(adapter::watch::cancelled_error("bend"));
+    }
+    crate::held_kernel::reran("bend", || adapter::bend_body(target, options))
+}
+
+/// `target` tapered along an axis as `options` say ([`adapter::taper_body`]).
+///
+/// # Errors
+/// The run was cancelled, or the kernel's refusal (a fit it cannot certify within the
+/// tolerance).
+pub fn taper_body(target: &Body, options: &adapter::services::taper::TaperOptions) -> Result<Body> {
+    if adapter::watch::cancelled() {
+        return Err(adapter::watch::cancelled_error("taper"));
+    }
+    crate::held_kernel::reran("taper", || adapter::taper_body(target, options))
+}
+
+/// `target` twisted about an axis as `options` say ([`adapter::twist_body`]).
+///
+/// # Errors
+/// The run was cancelled, or the kernel's refusal (a fit it cannot certify within the
+/// tolerance).
+pub fn twist_body(target: &Body, options: &adapter::services::twist::TwistOptions) -> Result<Body> {
+    if adapter::watch::cancelled() {
+        return Err(adapter::watch::cancelled_error("twist"));
+    }
+    crate::held_kernel::reran("twist", || adapter::twist_body(target, options))
+}
+
+/// The rigid motion (a row-vector 4×4 matrix, `out = [x y z 1] · m`) that carries a body
+/// through the bend `options` at `anchor` without deforming it: moved and turned as the bend
+/// moves and turns space there, and with `normal` (a seat face's outward normal) turned to stay
+/// seated on the bent surface ([`adapter::bend_carry`]).
+///
+/// # Errors
+/// The kernel's refusal of the options or the anchor.
+pub fn bend_carry(options: &adapter::services::bend::BendOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    adapter::bend_carry(options, anchor, normal)
+}
+
+/// [`bend_carry`] for a taper: the body is moved and turned, never scaled ([`adapter::taper_carry`]).
+///
+/// # Errors
+/// The kernel's refusal of the options or the anchor.
+pub fn taper_carry(options: &adapter::services::taper::TaperOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    adapter::taper_carry(options, anchor, normal)
+}
+
+/// [`bend_carry`] for a twist ([`adapter::twist_carry`]).
+///
+/// # Errors
+/// The kernel's refusal of the options or the anchor.
+pub fn twist_carry(options: &adapter::services::twist::TwistOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    adapter::twist_carry(options, anchor, normal)
+}
+
 /// Morph `target` by mapping `base`'s face `base_face` onto `control`'s face `control_face`
 /// ([`adapter::morph_surface`]).
 ///

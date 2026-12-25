@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 use crate::DocError;
 
+pub mod twist_law;
+
 const MAX_LEN: usize = 4096;
 const MAX_DEPTH: usize = 64;
 const MAX_ARGS: usize = 64;

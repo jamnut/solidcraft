@@ -1109,6 +1109,17 @@ pub enum ScaleAbout {
     Pick { at: GeoRef },
 }
 
+/// The surface whose lengths a bend keeps ([`FeatureKind::BendBody`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BendNeutral {
+    /// A plane: an origin, construction or explicit plane, or a picked planar face.
+    Plane { plane: PlaneRef },
+    /// The plane through a line of a 2D sketch along the bend axis: the neutral plane seen
+    /// edge on in a sketch square to the axis.
+    SketchLine { sketch: u64, curve: String },
+}
+
 /// Revolve axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1423,6 +1434,44 @@ impl AlignFrame {
         match z.normalized() {
             Some(z) if o.is_finite() => Ok((o, z)),
             _ => Err(DocError::Invalid("the frame has no finite origin and direction".into())),
+        }
+    }
+}
+
+/// A body a deformation carries along without deforming it (Rigid, on Bend, Twist and Taper
+/// Body): moved and turned as the deformation moves and turns space at its anchor, keeping its
+/// shape and size, so a setting stays true on a bent or twisted part. Read from a body's name
+/// alone, or from `{body, anchor?}`; always saved as the latter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(from = "RigidBodyIn")]
+pub struct RigidBody {
+    /// The body carried along.
+    pub body: BodyName,
+    /// Where on it the deformation is followed: a frame found again from the geometry on every
+    /// evaluation, as an Align's (its origin, and its z as a seat face's outward normal, which
+    /// the body keeps on the deformed surface). None: its centre of mass, turned as the
+    /// deformation turns space there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<AlignFrame>,
+}
+
+/// How a [`RigidBody`] may be written: its name, or `{body, anchor?}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RigidBodyIn {
+    Name(BodyName),
+    Full {
+        body: BodyName,
+        #[serde(default)]
+        anchor: Option<AlignFrame>,
+    },
+}
+
+impl From<RigidBodyIn> for RigidBody {
+    fn from(r: RigidBodyIn) -> Self {
+        match r {
+            RigidBodyIn::Name(body) => RigidBody { body, anchor: None },
+            RigidBodyIn::Full { body, anchor } => RigidBody { body, anchor },
         }
     }
 }
@@ -4615,6 +4664,105 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_original: bool,
     },
+    /// Bend bodies round the axis line `axis` (`body.bend`), keeping lengths on the neutral
+    /// plane `neutral`, which must be parallel to the axis: it wraps onto the cylinder about the
+    /// axis through it, so the radius is the axis's distance from the plane and the bend goes
+    /// towards the axis. The line of the plane nearest the axis stays put. Material on the far
+    /// side of the plane from the axis stretches, on the near side shrinks; faces and edges are
+    /// refitted within `tolerance`. `neutral` is `None` in a bend saved before the axis line
+    /// set the radius (plane, axis direction and radius): it is refused until picked again.
+    ///
+    /// `first_limit` and `second_limit` (each optional, in either order) stop the bend along the
+    /// part: each a planar face or plane, a line or a point, setting the plane square to the
+    /// part's direction through it. Past a limit the part runs on straight, tangent to the bend.
+    /// One limit bends from it towards the line that stays put and on past it; two bend between
+    /// them, and must have the bend axis between them (or level with one of them).
+    /// Faces crossing a limit's plane are split there.
+    BendBody {
+        bodies: Vec<BodyName>,
+        axis: AxisRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        neutral: Option<BendNeutral>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_limit: Option<GeoRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second_limit: Option<GeoRef>,
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+        /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
+        /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rigid: Vec<RigidBody>,
+    },
+    /// Twist bodies about an axis (`body.twist`): from the point `start` along `axis` from the
+    /// axis's own origin, each slice square to the axis turns about it by an angle growing to
+    /// `angle` (right-handed about the axis) over `length`: evenly, eased at the ends as
+    /// `continuity` says, or as `formula` says. Before the start and past the end the body turns
+    /// rigidly, by the angle there. Faces crossing the start or end plane are
+    /// split there; faces and edges are refitted within `tolerance`.
+    TwistBody {
+        bodies: Vec<BodyName>,
+        axis: AxisRef,
+        #[walk(length = "Start")]
+        start: Expr,
+        #[walk(length = "Length")]
+        length: Expr,
+        #[walk(angle = "Angle")]
+        angle: Expr,
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+        /// How smoothly the twist starts and ends (`format/pending/twist-body.rs`): `g0`, an
+        /// even twist with a crease at each end (twists saved before it); `g1`, the twist grows
+        /// from nothing (tangent); `g2`, from nothing at no rate either (curvature). Set aside
+        /// by a `formula`.
+        #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
+        continuity: [Continuity; 2],
+        /// How the angle grows along the twist instead, as a formula in `u` (0 where the twist
+        /// starts, 1 where it ends) whose value is a share of `angle` (`expr::twist_law`): `u` is
+        /// the even twist, `(2*u - 1)^3` a cuff. It may read parameters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        formula: Option<String>,
+        /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
+        /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rigid: Vec<RigidBody>,
+    },
+    /// Taper bodies along an axis (`body.taper`): from the point `start` along `axis` from the
+    /// axis's own origin, each slice square to the axis is scaled about it by a factor changing
+    /// from 1 to `scale` over `length`: evenly, eased at the ends as `continuity` says, or as
+    /// `formula` says. With a `direction` (an axis whose direction is square to `axis`) only
+    /// that way across the axis is scaled, for a wedge. Before the start and past the end the
+    /// body is scaled by the factor there. Faces crossing the start or end plane are split
+    /// there; faces and edges are refitted within `tolerance`.
+    TaperBody {
+        bodies: Vec<BodyName>,
+        axis: AxisRef,
+        #[walk(length = "Start")]
+        start: Expr,
+        #[walk(length = "Length")]
+        length: Expr,
+        #[walk(unitless = "Scale")]
+        scale: Expr,
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+        /// The one direction across the axis to scale (`format/pending/taper-body.rs`); left out
+        /// to scale both ways.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<AxisRef>,
+        /// How smoothly the taper starts and ends: `g0`, an even taper with a crease at each end;
+        /// `g1` tangent; `g2` curvature. Set aside by a `formula`.
+        #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
+        continuity: [Continuity; 2],
+        /// How the scale changes along the taper instead, as a formula in `u` (0 where the
+        /// taper starts, 1 where it ends) whose value is the share of the change from 1 to
+        /// `scale` made there (`expr::twist_law`). It may read parameters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        formula: Option<String>,
+        /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
+        /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rigid: Vec<RigidBody>,
+    },
     /// A surface body trimmed by a plane, a complete bounded sheet (`tool_body`), a face of a
     /// body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
     /// keeps the connected region of `keep`; a plane or face keeps its side. With `keep_more`,
@@ -6577,6 +6725,9 @@ impl FeatureKind {
             FeatureKind::SurfaceFromNet { .. } => "NetSurfaceFeature",
             FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
+            FeatureKind::BendBody { .. } => "BendBodyFeature",
+            FeatureKind::TwistBody { .. } => "TwistBodyFeature",
+            FeatureKind::TaperBody { .. } => "TaperBodyFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
             FeatureKind::SurfaceTrim { .. } => "TrimFeature",
@@ -6703,6 +6854,9 @@ impl FeatureKind {
             FeatureKind::SurfaceFromNet { .. } => "surface_from_net",
             FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
+            FeatureKind::BendBody { .. } => "bend_body",
+            FeatureKind::TwistBody { .. } => "twist_body",
+            FeatureKind::TaperBody { .. } => "taper_body",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
             FeatureKind::SurfaceChamfer { .. } => "surface_chamfer",
@@ -6949,6 +7103,9 @@ impl FeatureKind {
             FeatureKind::SurfaceFromNet { .. } => DefaultFeatureKind::NetSurface,
             FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
+            FeatureKind::BendBody { .. } => DefaultFeatureKind::Bend,
+            FeatureKind::TwistBody { .. } => DefaultFeatureKind::Twist,
+            FeatureKind::TaperBody { .. } => DefaultFeatureKind::Taper,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
             FeatureKind::SurfaceTrim { .. } => DefaultFeatureKind::Trim,
@@ -7209,6 +7366,9 @@ define_default_feature_kinds!(
     NetSurface => ("NetSurface", "feature_name.NetSurface", Some("cmd.surface_from_net")),
     EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
+    Bend => ("Bend", "feature_name.Bend", Some("cmd.body.bend")),
+    Twist => ("Twist", "feature_name.Twist", Some("cmd.body.twist")),
+    Taper => ("Taper", "feature_name.Taper", Some("cmd.body.taper")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),
     Trim => ("Trim", "feature_name.Trim", Some("ui.trim")),

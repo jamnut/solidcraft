@@ -2493,6 +2493,28 @@ fn hole_position_expressions(mut set: Value, kind: &FeatureKind) -> Value {
 /// A box placed by its centre stores that point in `corner` with `centred: true`. `solid.box`
 /// calls it `center`, so `timeline.edit` accepts `center` (or `centre`) directly, and refuses an
 /// ambiguous `corner` edit on a centred box unless `centred: false` is passed alongside (#32654).
+/// A Twist's or Taper's ends by the names `body.twist` and `body.taper` give them
+/// (`start_continuity`, `end_continuity`), set into the stored pair `continuity` [start, end];
+/// the end not named keeps its stored value.
+fn deform_end_fields(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Value> {
+    let (FeatureKind::TwistBody { continuity, .. } | FeatureKind::TaperBody { continuity, .. }) = kind else {
+        return Ok(set);
+    };
+    let Some(o) = set.as_object_mut() else {
+        return Ok(set);
+    };
+    let (start, end) = (o.remove("start_continuity"), o.remove("end_continuity"));
+    if start.is_none() && end.is_none() {
+        return Ok(set);
+    }
+    if o.contains_key("continuity") {
+        return Err(bad(cmd, "give `continuity` or `start_continuity`/`end_continuity`, not both"));
+    }
+    let [stored_start, stored_end] = continuity;
+    o.insert("continuity".into(), json!([start.unwrap_or_else(|| json!(stored_start)), end.unwrap_or_else(|| json!(stored_end))]));
+    Ok(set)
+}
+
 fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Value> {
     let FeatureKind::Box { centred: stored_centred, .. } = *kind else {
         return Ok(set);
@@ -2616,6 +2638,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     refuse_chamfer_both_second_sizes(&set, &before, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
     let set = box_center_field(set, &f.kind, cmd)?;
+    let set = deform_end_fields(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
@@ -5502,6 +5525,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::surface_boundary::COMMANDS)
         .chain(super::surface_morph::COMMANDS)
         .chain(super::surface_match::COMMANDS)
+        .chain(super::body_bend::COMMANDS)
+        .chain(super::body_twist::COMMANDS)
+        .chain(super::body_taper::COMMANDS)
         .chain(super::net_edits::COMMANDS)
         .any(|candidate| candidate.id == spec.id)
         || matches!(

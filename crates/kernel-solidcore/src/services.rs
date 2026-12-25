@@ -19,6 +19,7 @@
 pub mod form_affine;
 
 pub use solidcore_ops::Error;
+pub use solidcore_ops::bend;
 pub use solidcore_ops::constraint;
 pub use solidcore_ops::face_pair;
 /// Source facets and swept profile descriptors, before the importer asks a backend to build bodies.
@@ -33,6 +34,8 @@ pub use solidcore_record::step::p21;
 
 pub use solidcore_ops::ray_spline;
 pub use solidcore_ops::ray_tensor;
+pub use solidcore_ops::taper;
+pub use solidcore_ops::twist;
 /// Bounded ray proofs against a record's faces (forms picking).
 pub use solidcore_tess::ray;
 /// The record's geometry evaluated: curve and surface evaluation, exact NURBS forms, normal sections.

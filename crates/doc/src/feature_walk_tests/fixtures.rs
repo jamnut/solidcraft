@@ -460,6 +460,22 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "control": "B", "control_face": o, "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]},
                 "scale": "smorph.scale", "tolerance": "smorph.tolerance"}),
         ),
+        (
+            "bend_body",
+            json!({"type": "bend_body", "bodies": ["B"], "neutral": {"type": "plane", "plane": plane("bend")},
+                "axis": {"type": "model", "geo": {"type": "edge", "at": o}}, "first_limit": {"type": "face", "at": o},
+                "tolerance": "bend.tolerance"}),
+        ),
+        (
+            "twist_body",
+            json!({"type": "twist_body", "bodies": ["B"], "axis": {"type": "model", "geo": {"type": "edge", "at": o}},
+                "start": "twist.start", "length": "twist.length", "angle": "twist.angle", "tolerance": "twist.tolerance"}),
+        ),
+        (
+            "taper_body",
+            json!({"type": "taper_body", "bodies": ["B"], "axis": {"type": "model", "geo": {"type": "edge", "at": o}},
+                "start": "taper.start", "length": "taper.length", "scale": "taper.scale", "tolerance": "taper.tolerance"}),
+        ),
         ("unstitch", json!({"type": "unstitch", "body": "B"})),
         ("reverse_normal", json!({"type": "reverse_normal", "body": "B"})),
         ("surface_untrim", json!({"type": "surface_untrim", "face": {"body": "B", "point": o}, "holes": [o], "outer": true})),
