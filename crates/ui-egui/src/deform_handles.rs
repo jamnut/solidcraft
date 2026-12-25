@@ -1,12 +1,12 @@
 //! The view's handles for Twist, Taper and Bend Body.
 //!
-//! Twist and Taper: the axis through the bodies, a dot where the range starts and one where it
-//! ends (dragged along the axis), and at the end a ring with a dot for the twist's angle (dragged
+//! Twist and Taper: the axis through the bodies, a small cross on it where the range starts and one
+//! where it ends, each dragged along the axis by a dot on one arm, and at the end a ring with a dot for the twist's angle (dragged
 //! round) or the taper's end size (dragged out from the axis, the end ring shows it). Interactive,
 //! a click on the axis shows the move gizmo's arrows and rings where it passes the bodies' middle:
 //! they move the axis off the middle and tilt it ([`Placed`]). Twist's ring is at the end that turns
-//! further, and an arm out from the axis shows where it turns by nothing, with a dot that slides it
-//! along the range unless that place is picked.
+//! further, and a dot on the axis is where it turns by nothing: it slides along the range, unless that
+//! place is picked, which a smaller mark then shows.
 //!
 //! Bend, Interactive: the neutral plane, faint, with its middle line bent as the bodies are. The dot
 //! on the line's end sets the bend: it runs along the arc that end takes, straight out of the plane
@@ -19,7 +19,7 @@
 //! circle, with only the dots of the start and the end. Each drag writes the dialog's field, as
 //! typing there does.
 //!
-//! The dots off the axis lie at a slant to it and to each other ([`DOT_TURN`]), so
+//! The dots on the rings lie at a slant to the axis and to each other ([`DOT_TURN`]), so
 //! that looking straight along X, Y or Z does not put one on top of another. Resting on a handle
 //! names its field for a moment ([`brief_tip`]).
 use crate::SolveApp;
@@ -53,6 +53,9 @@ const DOT_TURN: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Drawn under Bend's line and arrows, which else are lost on the highlight of the picked body.
 const HALO: egui::Color32 = egui::Color32::from_rgba_premultiplied(170, 170, 170, 170);
 
+/// How long each arm of the crosses at the start and end is, as a share of the bodies' length.
+const LIMIT_ARM: f64 = 0.05;
+
 /// The most a bend can turn (radians): the kernel refuses bodies that close on themselves.
 const FULL_TURN: f64 = 359.0 * std::f64::consts::PI / 180.0;
 
@@ -62,7 +65,7 @@ fn scale_way(g: &Range, end: Vec3, e2: Vec3) -> (Vec3, f64) {
     if g.across.is_some() { (end + e2 * (g.reach * DOT_TURN.det_sin()), g.reach * DOT_TURN.det_cos()) } else { (end, g.reach) }
 }
 
-fn shown(app: &SolveApp, d: &Dialog) -> Option<Shown> {
+fn shown(app: &SolveApp, proj: &Proj, d: &Dialog) -> Option<Shown> {
     let Kind::DeformBody(k) = &d.kind else { return None };
     if k.op == Op::Bend {
         let v = bend_view(app, k, &d.inputs, &d.extra)?;
@@ -78,14 +81,15 @@ fn shown(app: &SolveApp, d: &Dialog) -> Option<Shown> {
     let g = range(app, k, &d.inputs, &d.extra)?;
     let (e1, e2) = across(&g);
     let (s, e) = (g.origin + g.dir * g.start, g.origin + g.dir * (g.start + g.length));
-    let mut grips = vec![("deform:start", s), ("deform:end", e)];
+    let arm = cross_ways(proj, &g)[0] * range_arm(&g);
+    let mut grips = vec![("deform:start", s + arm), ("deform:end", e - arm)];
     match k.op {
         Op::Twist => {
             let first = g.twist.is_some_and(|t| t.first());
             let a = g.twist.map_or(0.0, |t| t.far());
             grips.push(("deform:angle", if first { s } else { e } + (e1 * det::cos(a) + e2 * det::sin(a)) * (g.reach * TWIST_RING)));
             if let Some((_, zero, false)) = g.twist.and_then(|t| t.rate) {
-                grips.push(("deform:zero", zero_arm(&g, zero, e1)[1]));
+                grips.push(("deform:zero", g.origin + g.dir * zero));
             }
         }
         _ => {
@@ -97,11 +101,27 @@ fn shown(app: &SolveApp, d: &Dialog) -> Option<Shown> {
     Some(Shown::Range(g, grips))
 }
 
-/// The arm that shows where a twist turns by nothing: from the axis out, away from where the angle's
-/// arc starts.
-fn zero_arm(g: &Range, zero: f64, e1: Vec3) -> [Vec3; 2] {
-    let at = g.origin + g.dir * zero;
-    [at, at - e1 * (g.reach * TWIST_RING)]
+/// How long each arm of the crosses is that show where a twist or taper starts and ends: as Bend's.
+fn range_arm(g: &Range) -> f64 {
+    LIMIT_ARM * (g.bodies.1 - g.bodies.0).abs().max(2.0 * g.reach)
+}
+
+/// The ways of those crosses' arms, square to the axis: the one with the dots first, which is the first
+/// unless the view looks nearly along it.
+fn cross_ways(proj: &Proj, g: &Range) -> [Vec3; 2] {
+    let (a, b) = if g.across.is_some() { across(g) } else { solidcraft_engine::doc::ring_across(g.dir) };
+    let at = g.origin + g.dir * (g.start + 0.5 * g.length);
+    let seen = |way: Vec3| Some((proj.to_screen(at + way * range_arm(g))? - proj.to_screen(at)?).length());
+    if seen(a).zip(seen(b)).is_some_and(|(a, b)| a < 0.5 * b) { [b, a] } else { [a, b] }
+}
+
+/// A small cross at `at` with its arms, `arm` long, along `ways`.
+fn cross_at(painter: &egui::Painter, proj: &Proj, at: Vec3, ways: [Vec3; 2], arm: f64, (halo, stroke): (f32, Stroke)) {
+    for way in ways {
+        let line = polyline(proj, [at - way * arm, at + way * arm].into_iter());
+        painter.add(Shape::line(line.clone(), Stroke::new(halo, HALO)));
+        painter.add(Shape::line(line, stroke));
+    }
 }
 
 /// The two directions across the axis the handles use: Taper's one way first, where it has one,
@@ -138,7 +158,7 @@ fn plane_corners(v: &BendView) -> [Vec3; 4] {
 /// the arm across the bodies, from its plain end to the one with the dot, the two dots to opposite
 /// sides, and the arm the way the plane faces.
 fn limit_cross(v: &BendView, first: bool) -> [[Vec3; 2]; 2] {
-    let arm = 0.07 * v.length();
+    let arm = LIMIT_ARM * v.length();
     let s = if first { v.at.run.0 } else { v.at.run.1 };
     let way = if first == v.swapped { arm } else { -arm };
     let (sin, cos) = (v.at.curvature * s).det_sin_cos();
@@ -211,7 +231,7 @@ fn is_bend(d: &Dialog) -> bool {
 /// Whether `p` is on one of the dots, and whether it is on the gizmo.
 fn under(app: &SolveApp, proj: &Proj, d: &Dialog, p: Pos2) -> (bool, bool) {
     let placing = matches!(&d.kind, Kind::DeformBody(k) if k.placing);
-    let (placed, mut grips) = match shown(app, d) {
+    let (placed, mut grips) = match shown(app, proj, d) {
         Some(Shown::Range(g, grips)) => (g.placed, grips),
         Some(Shown::Bend(v, grips)) => (v.placed, grips),
         None => return (false, false),
@@ -225,8 +245,8 @@ fn under(app: &SolveApp, proj: &Proj, d: &Dialog, p: Pos2) -> (bool, bool) {
 }
 
 /// Bend's plane where the gizmo can move it.
-fn shown_plane(app: &SolveApp, d: &Dialog) -> Option<BendView> {
-    match shown(app, d)? {
+fn shown_plane(app: &SolveApp, proj: &Proj, d: &Dialog) -> Option<BendView> {
+    match shown(app, proj, d)? {
         Shown::Bend(v, _) if v.placed.is_some() => Some(v),
         _ => None,
     }
@@ -240,7 +260,7 @@ pub(crate) fn dismiss(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(d) = app.dialog.as_ref().filter(|d| applies(d)) else { return false };
     let shown = matches!(&d.kind, Kind::DeformBody(k) if k.placing && k.mode == BendMode::Interactive);
     let (on_dot, on_gizmo) = under(app, proj, d, p);
-    let open = !shown && !on_dot && plane_takes_clicks(d) && matches!(shown_plane(app, d), Some(v) if on_neutral(proj, &v, p));
+    let open = !shown && !on_dot && plane_takes_clicks(d) && matches!(shown_plane(app, proj, d), Some(v) if on_neutral(proj, &v, p));
     if let Some(Kind::DeformBody(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
         k.placing = open || (shown && on_gizmo && !on_dot);
     }
@@ -551,7 +571,7 @@ fn deg_text(rad: f64) -> String {
 }
 
 pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
-    let Some(shown) = shown(app, d) else { return };
+    let Some(shown) = shown(app, proj, d) else { return };
     let t = Tokens::get();
     let thin = Stroke::new(1.2, t.manipulator);
     let step = crate::canvas::snap_step(app.cam.half_height(), crate::canvas::grid_draw_context(app, proj));
@@ -611,11 +631,6 @@ fn range_handles(
         Op::Twist => {
             let r = g.reach * TWIST_RING;
             let a = g.twist.map_or(0.0, |t| t.far());
-            if let Some((_, zero, _)) = g.twist.and_then(|t| t.rate) {
-                let arm = polyline(proj, zero_arm(g, zero, e1).into_iter());
-                painter.add(Shape::line(arm.clone(), Stroke::new(3.5, HALO)));
-                painter.add(Shape::line(arm, Stroke::new(1.5, t.accent)));
-            }
             painter.add(Shape::line(circle(proj, end, e1, e2, r), Stroke::new(1.0, t.manipulator.gamma_multiply(0.5))));
             // The start's direction and the arc the end turns through.
             painter.add(Shape::line(polyline(proj, [end, end + e1 * r].into_iter()), thin));
@@ -638,6 +653,16 @@ fn range_handles(
             ));
         }
     }
+    let ways = cross_ways(proj, g);
+    for s in [g.start, g.start + g.length] {
+        cross_at(painter, proj, at(s), ways, range_arm(g), (3.5, Stroke::new(1.5, t.manipulator)));
+    }
+    // A picked zero is not dragged: a plain mark on the axis.
+    if let Some((_, zero, true)) = g.twist.and_then(|t| t.rate)
+        && let Some(p) = proj.to_screen(at(zero))
+    {
+        painter.circle(p, 3.5, egui::Color32::WHITE, Stroke::new(1.5, t.accent));
+    }
     for (name, w) in grips {
         let Some(p) = grip(app, ui, painter, proj, name, *w) else { continue };
         // On to another handle: done with the axis.
@@ -645,13 +670,13 @@ fn range_handles(
         let Some(p) = p else { continue };
         match *name {
             "deform:start" => {
-                if let Some(s) = crate::canvas::along(proj, p, g.origin, g.dir) {
+                if let Some(s) = crate::canvas::along(proj, p, g.origin + ways[0] * range_arm(g), g.dir) {
                     let s = s.min(g.start + g.length - 0.01 * span);
                     k.start = len(settled(s - g.ends.0, 0.01 * span));
                 }
             }
             "deform:end" => {
-                if let Some(s) = crate::canvas::along(proj, p, g.origin, g.dir) {
+                if let Some(s) = crate::canvas::along(proj, p, g.origin - ways[0] * range_arm(g), g.dir) {
                     let s = s.max(g.start + 0.01 * span);
                     k.end = len(settled(g.ends.1 - s, 0.01 * span));
                 }
@@ -672,8 +697,7 @@ fn range_handles(
                 }
             }
             "deform:zero" => {
-                let [_, out] = zero_arm(g, 0.0, e1);
-                if let Some(s) = crate::canvas::along(proj, p, out, g.dir)
+                if let Some(s) = crate::canvas::along(proj, p, g.origin, g.dir)
                     && let Some(rate) = &mut k.rate
                 {
                     let share = ((s - g.start) / g.length).clamp(0.0, 1.0);
@@ -891,12 +915,8 @@ fn stepped_turn(turn: f64, most: f64) -> f64 {
 /// A small cross on the neutral plane at its own point, the one that stays put.
 fn plane_cross(painter: &egui::Painter, proj: &Proj, v: &BendView) {
     let t = Tokens::get();
-    let (at, arm) = (v.at.origin + v.at.along * v.still(), 0.025 * v.length());
-    for way in [v.at.along, v.at.axis] {
-        let line = polyline(proj, [at - way * arm, at + way * arm].into_iter());
-        painter.add(Shape::line(line.clone(), Stroke::new(4.0, HALO)));
-        painter.add(Shape::line(line, Stroke::new(2.0, t.accent)));
-    }
+    let at = v.at.origin + v.at.along * v.still();
+    cross_at(painter, proj, at, [v.at.along, v.at.axis], 0.025 * v.length(), (4.0, Stroke::new(2.0, t.accent)));
 }
 
 /// Two small arrows on the bend's dot, the two ways it can go: square to the bent line's end.

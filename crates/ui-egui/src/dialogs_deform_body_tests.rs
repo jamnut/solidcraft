@@ -618,7 +618,7 @@ fn the_handles_keep_clear_of_each_other_in_the_standard_views() {
     };
     for (command, names) in [
         ("body.bend", vec!["deform:start", "deform:end", "deform:bend", "deform:radius"]),
-        ("body.twist", vec!["deform:start", "deform:end", "deform:angle"]),
+        ("body.twist", vec!["deform:start", "deform:end", "deform:angle", "deform:zero"]),
         ("body.taper", vec!["deform:start", "deform:end", "deform:scale"]),
     ] {
         for wedge in [false, true] {
@@ -1058,6 +1058,9 @@ fn a_twists_zero_is_dragged_and_its_angle_follows_the_far_end() {
         h.frames(3);
         bend(h.app.dialog.as_mut().unwrap()).rate.clone().unwrap().zero_at
     };
+    // The three along the axis lie apart: the insets' dots out on their crosses, one to each side.
+    let [zero, start, end] = ["deform:zero", "deform:start", "deform:end"].map(|n| h.at(&json!({"handle": n})).unwrap());
+    assert!((start[0] - zero[0]) * (end[0] - zero[0]) < 0.0, "{start:?} {zero:?} {end:?}");
     assert_eq!(to_height(&mut h, 20.5), "50");
     assert_eq!(to_height(&mut h, 80.0), "100");
     let height = |h: &mut Harness| h.at(&json!({"handle": "deform:angle"})).unwrap()[1];

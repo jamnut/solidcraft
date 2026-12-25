@@ -42,10 +42,10 @@ name appears for about two seconds.
 
 | Tool | Point | Changes |
 |---|---|---|
-| Twist, Taper | At the start of the axis | Start inset |
-| Twist, Taper | At the end of the axis | End inset |
+| Twist, Taper | On the small cross where the change starts | Start inset |
+| Twist, Taper | On the small cross where it ends | End inset |
 | Twist | On the ring, at the end that turns further | Angle |
-| Twist | On the arm that stands out from the axis | Zero position |
+| Twist | Directly on the axis | Zero position |
 | Taper | On the ring around the end | End scale |
 | Bend | On the small cross where the bend starts | Start inset |
 | Bend | On the small cross where the bend ends | End inset |
@@ -140,9 +140,9 @@ although the picture looks right. See [Limits and troubleshooting](#limits-and-t
    sketch line under **Direction**.
 3. Drag the point on the ring to set the **Angle**. The line below the fields shows how far the body
    turns in all.
-4. To keep another place than the start still, drag the point on the arm along the axis. In the middle,
-   the two ends turn in opposite directions.
-5. To twist only part of the body, drag the start and end points along the axis.
+4. To keep another place than the start still, drag the point on the axis along it. In the middle, the
+   two ends turn in opposite directions.
+5. To twist only part of the body, drag the points on the two small crosses along the axis.
 6. To move or tilt the axis, click it and use the gizmo.
 7. If the twist should start or end softly, change **Ease at start** and **Ease at end**.
 8. Click **OK**.
