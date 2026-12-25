@@ -99,6 +99,7 @@ pub fn twist_body_with_history(
 /// The twist `options` say. A steady twist with a side unlimited runs on to `cover` there
 /// (the stretch of the axis, from `options.origin`, the deformed material spans), padded so
 /// its end planes stay clear of that material.
+#[allow(clippy::float_arithmetic)] // a pad past the material: how far it goes decides nothing
 fn twist_map(options: &TwistOptions, cover: [f64; 2]) -> Result<TwistMap> {
     let Some(zero) = &options.zero else {
         if !options.limits.is_empty() {

@@ -395,6 +395,7 @@ mod tests {
     /// a quarter on the bottom), and the sides are never split. A limit at z = 25 stops the top
     /// at an eighth and a half turned; `start` with `zero`, and limits without it, are refused.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "the corners' expected places, by hand")]
     fn body_twist_turns_steadily_about_a_picked_zero() {
         let mut s = Session::new(solidcraft_doc::Document::new("test"));
         run(&mut s, "parameters.add", json!({"name": "Z0", "expression": "10 mm"}));
