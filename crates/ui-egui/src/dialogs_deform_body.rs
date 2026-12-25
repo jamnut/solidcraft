@@ -7,6 +7,11 @@
 //! the bodies begin, an empty Length runs to where they end. The numbers found go to the command,
 //! so the feature keeps them. Taper may also take a direction across the axis (a wedge).
 //!
+//! Twist turns at a rate ([`Rate`]): by its angle for each length along the axis. Where it turns by
+//! nothing is a place along its range, in percent, or in Explicit a picked one; Explicit may also
+//! pick the places its insets are measured from. A twist saved with the end's whole angle instead
+//! keeps that and has none of these.
+//!
 //! Bend has two modes ([`BendMode`]). Interactive: a neutral plane through the bodies' middle, along
 //! the picked direction, else their longest side, and facing the way they are thinnest; moved and
 //! turned from there by the gizmo Twist's and Taper's axis has. The bend is the angle from one end
@@ -17,7 +22,7 @@ use crate::dialogs::tool_body::ToolBody;
 use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
-    selection::{AXES, AXIS_PICKS, BODIES, CURVES, EDGES, PLANAR_FACES, PLANES, SelInput},
+    selection::{AXES, AXIS_PICKS, BODIES, CONSTRUCTION_POINTS, CURVES, EDGES, PLANAR_FACES, PLANES, POINTS, SNAP_POINTS, SelInput, VERTICES},
     tool_form::Field,
 };
 use cad_geom::det::DetMath;
@@ -34,6 +39,19 @@ use solidcraft_engine::{
 /// edge or face that is gone): sent to the command as stored until another is picked.
 const KEPT_AXIS: &str = "deform_axis";
 const KEPT_DIRECTION: &str = "deform_direction";
+
+/// Explicit, a twist at a rate: the pick where it turns by nothing, and those its insets are measured
+/// from instead of the bodies' ends. Each with the command's name for it, and the key its stored
+/// reference is kept under in `extra` where the view cannot show it.
+pub(crate) const PLACES: [(&str, &str, &str); 3] = [
+    ("Zero (optional)", "zero", "deform_zero"),
+    ("Start limit (optional)", "first_limit", "deform_first_limit"),
+    ("End limit (optional)", "second_limit", "deform_second_limit"),
+];
+
+/// What those take: a plane or face square to the axis, a line in such a plane, or a point.
+pub(crate) const PLACE_PICKS: crate::selection::Accept =
+    PLANES | PLANAR_FACES | AXES | EDGES | CURVES | VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS;
 
 /// Which of the three commands the dialog runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,17 +136,26 @@ pub struct DeformBody {
     other: Option<Box<DeformBody>>,
     /// While this is `other`: its Taper direction, the pick and what is kept without one.
     wedge: (Vec<Sel>, Option<Value>),
-    /// Edit Feature: a twist at a steady rate about a picked place.
-    pub steady: Option<SteadyTwist>,
+    /// Twist: `angle` is a rate. `None` in Edit Feature of one saved with the end's whole angle.
+    pub rate: Option<Rate>,
 }
 
-/// What Edit Feature shows and keeps of a steady twist (`body.twist` with `zero`), which has no
-/// insets and no eased ends: `angle` is then turned over each `length`.
+/// A twist's rate, and where along its range it turns by nothing.
 #[derive(Clone, Debug)]
-pub struct SteadyTwist {
-    pub length: String,
-    /// `zero` and the limits as the feature stores them, sent back as they are.
-    places: Map<String, Value>,
+pub struct Rate {
+    /// The length `angle` is turned over.
+    pub per: String,
+    /// Whether that was typed or stored: until then it is the bodies' length along the axis, so that
+    /// a new twist turns them by its angle from end to end.
+    pub per_set: bool,
+    /// Where it turns by nothing, in percent of the range from its start; a picked place goes before it.
+    pub zero_at: String,
+}
+
+impl Default for Rate {
+    fn default() -> Self {
+        Self { per: String::new(), per_set: false, zero_at: "0".into() }
+    }
 }
 
 impl DeformBody {
@@ -154,7 +181,7 @@ impl DeformBody {
             direction: None,
             other: None,
             wedge: (Vec::new(), None),
-            steady: None,
+            rate: (op == Op::Twist).then(Rate::default),
         }
     }
 }
@@ -173,11 +200,13 @@ pub(crate) const NEUTRAL_PICKS: crate::selection::Accept = PLANES | PLANAR_FACES
 /// Taper's one way across the axis to scale, always the pick after the axis or direction.
 pub(crate) const WEDGE: &str = "Scale only along (optional)";
 
-/// The picks of `op` in `mode`: the bodies, then the direction or the axis, then the operation's own.
-fn inputs(op: Op, mode: BendMode) -> Vec<SelInput> {
+/// The picks of `op` in `mode`: the bodies, then the direction or the axis, then the operation's own
+/// (`rated`: a twist at a rate).
+fn inputs(op: Op, mode: BendMode, rated: bool) -> Vec<SelInput> {
     let explicit = mode == BendMode::Explicit;
     let mut v = vec![SelInput::new("Bodies", BODIES, true), SelInput::new(if explicit { BEND_AXIS } else { DIRECTION }, DIRECTION_PICKS, false)];
     match op {
+        Op::Twist if explicit && rated => v.extend(PLACES.map(|(label, ..)| SelInput::new(label, PLACE_PICKS, false))),
         Op::Twist => {}
         Op::Taper => v.push(SelInput::new(WEDGE, AXES | EDGES | CURVES, false)),
         Op::Bend if explicit => v.push(SelInput::new(NEUTRAL, NEUTRAL_PICKS, false)),
@@ -266,10 +295,41 @@ pub(crate) struct Range {
     pub reach: f64,
     /// Where the bodies start and end along the axis.
     pub bodies: (f64, f64),
+    /// What the insets are measured from: those, or the places picked for them.
+    pub ends: (f64, f64),
+    /// Twist: how it turns, where its values say.
+    pub twist: Option<Twist>,
     /// Taper: the one way it scales, if one is picked.
     pub across: Option<Vec3>,
     /// Interactive: what the axis's placement is measured from.
     pub placed: Option<Placed>,
+}
+
+/// How a twist turns over its range (radians).
+#[derive(Clone, Copy)]
+pub(crate) struct Twist {
+    /// The turn its profile gives the shares of.
+    pub whole: f64,
+    /// The share turned at its zero, taken off all along.
+    pub there: f64,
+    /// How far the start and the end turn.
+    pub at_ends: (f64, f64),
+    /// At a rate: the length its angle is turned over, where along the axis it turns by nothing, and
+    /// whether that is a picked place.
+    pub rate: Option<(f64, f64, bool)>,
+}
+
+impl Twist {
+    /// Whether the start turns further than the end and so shows the angle better: clearly further, so
+    /// that a zero dragged about the middle does not swap the two.
+    pub fn first(&self) -> bool {
+        self.at_ends.0.abs() > 1.1 * self.at_ends.1.abs()
+    }
+
+    /// The turn at that end.
+    pub fn far(&self) -> f64 {
+        if self.first() { self.at_ends.0 } else { self.at_ends.1 }
+    }
 }
 
 /// Where the gizmo moves and tilts an axis from: the bodies' middle, the two directions square to
@@ -370,10 +430,6 @@ pub(crate) fn direction_prompt(s: &solidcraft_engine::Session, d: &crate::dialog
 }
 
 pub(crate) fn range(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: &Map<String, Value>) -> Option<Range> {
-    if k.steady.is_some() {
-        // It runs by its zero and limits, which the view does not draw.
-        return None;
-    }
     let b = bend_box(app, &picked_bodies(inputs))?;
     let (origin, dir, placed) = match k.mode {
         BendMode::Interactive => {
@@ -390,8 +446,11 @@ pub(crate) fn range(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: 
     let (lo, hi) = solidcraft_engine::doc::box_along(b, origin, dir);
     let reach = corners(b).into_iter().fold(0.0_f64, |far, c| far.max((c - origin - dir * (c - origin).dot(dir)).length()));
     let inset = |text: &str| if text.trim().is_empty() { Some(0.0) } else { value(app, text, ValueKind::Length) };
-    let start = lo + inset(&k.start)?;
-    let length = hi - inset(&k.end)? - start;
+    let places = if k.rate.is_some() && k.mode == BendMode::Explicit { stations(app, inputs, extra, (origin, dir))? } else { [None; 3] };
+    let ends = solidcraft_engine::doc::twist_ends((lo, hi), [places[1], places[2]]);
+    let start = ends.0 + inset(&k.start)?;
+    let length = ends.1 - inset(&k.end)? - start;
+    let twist = if k.op == Op::Twist { twist_at(app, k, places[0], hi - lo, (start, length)) } else { None };
     let across = match crate::selection::items(inputs, 2).first() {
         _ if k.op != Op::Taper => None,
         Some(sel) => Some(unit(crate::dialogs::axis_of(app, sel)?.1)?),
@@ -402,7 +461,87 @@ pub(crate) fn range(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: 
         Some(w) if placed.is_some_and(|p| p.tilt != [0.0; 3]) => Some(unit(w - dir * w.dot(dir))?),
         w => w,
     };
-    Some(Range { origin, dir, start, length, reach: reach.max(1e-3 * (hi - lo).abs()).max(1e-3), bodies: (lo, hi), across, placed })
+    Some(Range { origin, dir, start, length, reach: reach.max(1e-3 * (hi - lo).abs()).max(1e-3), bodies: (lo, hi), ends, twist, across, placed })
+}
+
+/// The pick in the box `label`.
+fn picked<'a>(inputs: &'a [SelInput], label: &str) -> Option<&'a Sel> {
+    inputs.iter().find(|i| i.label == label)?.items.first()
+}
+
+/// How far along the axis each of [`PLACES`] lies, `None` where none is picked. `None` altogether where
+/// one cannot be found.
+fn stations(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>, axis: (Vec3, Vec3)) -> Option<[Option<f64>; 3]> {
+    let mut out = [None; 3];
+    for (at, (label, _, kept)) in out.iter_mut().zip(PLACES) {
+        *at = match picked(inputs, label) {
+            Some(sel) => Some(station(app, sel, axis)?),
+            // Stored as something the view has no pick for: only the feature knows where it is.
+            None if extra.contains_key(kept) => return None,
+            None => None,
+        };
+    }
+    Some(out)
+}
+
+/// How far along the axis `(origin, dir)` the plane square to it that `sel` gives lies.
+fn station(app: &SolveApp, sel: &Sel, (origin, dir): (Vec3, Vec3)) -> Option<f64> {
+    let s = &app.session;
+    let at = match sel {
+        Sel::Face { body, index, .. } => crate::dialogs::planar_face(s, body, *index)?.0,
+        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(s, name, *feature)?.origin,
+        Sel::Vertex { point, .. } | Sel::PointCloudPoint { point, .. } => *point,
+        Sel::ConstructionPoint { name, feature } => crate::dialogs::point_of_pick(s, name, *feature)?,
+        Sel::SketchPoint { id } => {
+            let (sketch, point) = id.split_once(':')?;
+            crate::dialogs::sketch_point_of_pick(s, sketch.parse().ok()?, point)?
+        }
+        sel => crate::dialogs::axis_of(app, sel)?.0,
+    };
+    use solidcraft_engine::kernel::services::twist::{Limit, twist_station};
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    twist_station(arr(origin), arr(dir), &Limit::Point { at: arr(at) }).ok()
+}
+
+/// A place as the command takes it: the pick, or the stored reference while that is what is picked.
+fn place_arg(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>, label: &str, kept: &str) -> Result<Option<Value>, String> {
+    let Some(sel) = picked(inputs, label) else { return Ok(extra.get(kept).cloned()) };
+    match extra.get(&shown_key(kept)) {
+        Some(was) if was.get("pick") == Some(&json!(sel)) => Ok(was.get("stored").cloned()),
+        _ => crate::dialogs::construct_ref(app, sel).map(Some),
+    }
+}
+
+/// The `extra` key of a stored place that is shown as a pick: both, so that it is sent back as it is.
+fn shown_key(kept: &str) -> String {
+    format!("{kept}:shown")
+}
+
+/// The length a twist at a rate turns its angle over, as a field shows it: the bodies' `length` along
+/// the axis until one is given.
+fn per_text(rate: &Rate, length: f64) -> String {
+    if rate.per_set { rate.per.clone() } else { format!("{} mm", round(length)) }
+}
+
+/// How the dialog's twist turns over the range `(start, length)` of bodies `whole` mm long, its zero
+/// picked `at` that far along the axis.
+fn twist_at(app: &SolveApp, k: &DeformBody, at: Option<f64>, whole: f64, (start, length): (f64, f64)) -> Option<Twist> {
+    let angle = amount(app, k)?;
+    let Some(rate) = &k.rate else { return Some(Twist { whole: angle, there: 0.0, at_ends: (0.0, angle), rate: None }) };
+    let per = value(app, &per_text(rate, whole), ValueKind::Length).filter(|p| *p > 1e-9)?;
+    if length <= 1e-9 {
+        return None;
+    }
+    let zero = match at {
+        Some(at) => (at - start) / length,
+        None if rate.zero_at.trim().is_empty() => 0.0,
+        None => value(app, &rate.zero_at, ValueKind::Unitless)? / 100.0,
+    };
+    let law = profile(app, k)?;
+    let there = solidcraft_engine::doc::twist_from_zero(|u| law(u).map(|v| v[0]), zero)?;
+    let turn = angle * length / per;
+    let at_ends = (turn * (law(0.0)?[0] - there), turn * (law(1.0)?[0] - there));
+    Some(Twist { whole: turn, there, at_ends, rate: Some((per, start + zero * length, at.is_some())) })
 }
 
 /// The share of a twist or taper at each place along its range, from 0 to 1, and how fast it changes.
@@ -644,9 +783,12 @@ pub(crate) fn switch_mode(d: &mut crate::dialogs::Dialog, to: BendMode) {
     if k.mode == to {
         return;
     }
-    let bend = k.op == Op::Bend;
+    let (op, rated) = (k.op, k.rate.is_some());
     let mut next = k.other.take().map_or_else(|| DeformBody::new(k.op), |other| *other);
     next.mode = to;
+    if k.rate.is_none() {
+        next.rate = None;
+    }
     next.tolerance.clone_from(&k.tolerance);
     // Taper's one direction stands in both modes' rows, so its pick is put by here.
     let mut picks = std::mem::take(&mut next.wedge);
@@ -662,21 +804,25 @@ pub(crate) fn switch_mode(d: &mut crate::dialogs::Dialog, to: BendMode) {
     left.wedge = picks;
     left.placing = false;
     k.other = Some(Box::new(left));
-    d.deform_picks(to == BendMode::Explicit, bend);
+    d.deform_picks(to == BendMode::Explicit, op, rated);
 }
 
-/// The open Twist, Taper or Bend dialog's mode; `None` for any other dialog and for a steady
-/// twist, whose axis is always picked.
+/// Whether the dialog makes its feature without a pick in the box `label`.
+pub(crate) fn optional_pick(kind: &Kind, label: &str) -> bool {
+    matches!(kind, Kind::DeformBody(_)) && PLACES.iter().any(|(place, ..)| *place == label)
+}
+
+/// The open Twist, Taper or Bend dialog's mode; `None` for any other dialog.
 pub(crate) fn deform_mode(d: &crate::dialogs::Dialog) -> Option<BendMode> {
     match &d.kind {
-        Kind::DeformBody(k) if k.steady.is_none() => Some(k.mode),
+        Kind::DeformBody(k) => Some(k.mode),
         _ => None,
     }
 }
 
 pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let op = Op::of(id)?;
-    Some((Kind::DeformBody(DeformBody::new(op)), inputs(op, BendMode::Interactive)))
+    Some((Kind::DeformBody(DeformBody::new(op)), inputs(op, BendMode::Interactive, true)))
 }
 
 /// The `extra` key of what the pick box `label` uses while nothing is picked in it: a line, direction
@@ -688,7 +834,7 @@ pub(crate) fn kept_key(label: &str) -> Option<&'static str> {
         NEUTRAL => Some(KEPT_NEUTRAL),
         DIRECTION => Some(RING_DIR),
         WEDGE => Some(KEPT_DIRECTION),
-        _ => None,
+        _ => PLACES.iter().find(|(place, ..)| *place == label).map(|(.., kept)| *kept),
     }
 }
 
@@ -699,20 +845,13 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut DeformBody, inputs
     if k.op == Op::Bend {
         return bend_rows(app, host, k, inputs, extra);
     }
-    if let Some(steady) = &mut k.steady {
-        return host.show([
-            Field::expr("deform_angle", tr!(app, "ui.deform_body.angle"), &mut k.angle, ""),
-            Field::expr("deform_per_length", tr!(app, "ui.deform_body.per_length"), &mut steady.length, ""),
-            Field::expr("deform_tolerance", tr!(app, "ui.deform_body.tolerance"), &mut k.tolerance, ""),
-            Field::hint("deform_steady_note", tr!(app, "ui.deform_body.steady_note")),
-        ]);
-    }
     let mut enter = host.show([
         Field::expr("deform_start", tr!(app, "ui.deform_body.start"), &mut k.start, ""),
         Field::expr("deform_end", tr!(app, "ui.deform_body.end"), &mut k.end, ""),
     ]);
     enter |= place_rows(app, host, k, inputs, extra);
     enter |= match k.op {
+        Op::Twist if k.rate.is_some() => rate_rows(app, host, k, inputs, extra),
         Op::Twist => host.show([Field::expr("deform_angle", tr!(app, "ui.deform_body.angle"), &mut k.angle, "")]),
         _ => host.show([Field::expr("deform_scale", tr!(app, "ui.deform_body.scale"), &mut k.scale, "")]),
     };
@@ -729,6 +868,31 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut DeformBody, inputs
             Field::text("deform_formula", tr!(app, "ui.deform_body.formula"), &mut k.formula, tr!(app, "ui.deform_body.formula_hint")),
             Field::expr("deform_tolerance", tr!(app, "ui.deform_body.tolerance"), &mut k.tolerance, ""),
         ]);
+    }
+    enter
+}
+
+/// The rate of a twist, how far that turns the bodies, and where it turns by nothing.
+fn rate_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut DeformBody, inputs: &[SelInput], extra: &Map<String, Value>) -> bool {
+    let now = range(app, k, inputs, extra);
+    let turns = now.as_ref().and_then(|g| g.twist).map(|t| degrees(t.at_ends.1 - t.at_ends.0));
+    let Some(rate) = &mut k.rate else { return false };
+    if let Some(g) = now.filter(|_| !rate.per_set) {
+        rate.per = per_text(rate, g.bodies.1 - g.bodies.0);
+    }
+    let was = rate.per.clone();
+    let mut enter = host.show([
+        Field::expr("deform_angle", tr!(app, "ui.deform_body.angle"), &mut k.angle, ""),
+        Field::expr("deform_per_length", tr!(app, "ui.deform_body.per_length"), &mut rate.per, ""),
+    ]);
+    rate.per_set |= rate.per != was;
+    if let Some(turns) = turns {
+        enter |= host.show([Field::hint("deform_turns_note", &tr!(app, "ui.deform_body.turns_note", angle = &turns))]);
+    }
+    // A picked place says it.
+    let [(zero, _, kept), ..] = PLACES;
+    if k.mode == BendMode::Interactive || (picked(inputs, zero).is_none() && !extra.contains_key(kept)) {
+        enter |= host.show([Field::expr("deform_zero", tr!(app, "ui.deform_body.zero_at"), &mut rate.zero_at, "")]);
     }
     enter
 }
@@ -941,23 +1105,6 @@ pub fn commands(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: &Map
         }
         return Ok(vec![(k.op.command().into(), p)]);
     }
-    if let Some(steady) = &k.steady {
-        let axis = match picks(1).first() {
-            Some(sel) => followed_axis(app, sel)?,
-            None => extra.get(KEPT_AXIS).cloned().ok_or_else(|| tr!(app, "ui.deform_body.pick_axis").to_string())?,
-        };
-        let mut p = steady.places.clone();
-        for (key, value) in [
-            ("bodies", json!(bodies)),
-            ("axis", axis),
-            ("length", json!(steady.length)),
-            ("angle", json!(k.angle)),
-            ("tolerance", json!(k.tolerance)),
-        ] {
-            p.insert(key.into(), value);
-        }
-        return Ok(vec![(k.op.command().into(), Value::Object(p))]);
-    }
     let or = |text: &str| if text.trim().is_empty() { "0 mm".to_string() } else { text.to_string() };
     let mut p = json!({ "bodies": bodies, "tolerance": k.tolerance, "range": {"start": or(&k.start), "end": or(&k.end)} });
     if k.mode == BendMode::Explicit {
@@ -973,7 +1120,27 @@ pub fn commands(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: &Map
         }
     }
     match k.op {
-        Op::Twist => p["angle"] = json!(k.angle),
+        Op::Twist => {
+            p["angle"] = json!(k.angle);
+            if let Some(rate) = &k.rate {
+                p["per"] = if rate.per_set {
+                    json!(rate.per)
+                } else {
+                    let g = range(app, k, inputs, extra).ok_or_else(|| tr!(app, "ui.deform_body.pick_axis").to_string())?;
+                    json!(per_text(rate, g.bodies.1 - g.bodies.0))
+                };
+                if k.mode == BendMode::Explicit {
+                    for (label, key, kept) in PLACES {
+                        if let Some(place) = place_arg(app, inputs, extra, label, kept)? {
+                            p[key] = place;
+                        }
+                    }
+                }
+                if p.get("zero").is_none() {
+                    p["zero_at"] = json!(if rate.zero_at.trim().is_empty() { "0" } else { rate.zero_at.trim() });
+                }
+            }
+        }
         _ => {
             p["scale"] = json!(k.scale);
             if let Some(dir) = axis_arg(app, picks(2), extra, KEPT_DIRECTION)? {
@@ -1028,6 +1195,39 @@ fn refill_axis(app: &SolveApp, f: &Feature, axis: &AxisRef, input: Option<&mut S
     }
 }
 
+/// Puts a twist's stored zero and limits in their boxes ([`PLACES`]), each kept as it is stored until
+/// another is picked. A `steady` twist's one limit stops the side of the zero it is on, whichever of the
+/// two it is saved as: here it goes in the box for that side.
+fn refill_places(
+    app: &SolveApp,
+    stored: [Option<&solidcraft_engine::doc::construct::GeoRef>; 3],
+    steady: bool,
+    inputs: &mut [SelInput],
+    extra: &mut Map<String, Value>,
+) {
+    let axis = axis_line(app, inputs, extra);
+    let picks = stored.map(|g| g.and_then(|g| crate::dialogs::place_pick(&app.session, g)));
+    let mut order = [0, 1, 2];
+    if steady && (stored[1].is_some() != stored[2].is_some()) {
+        let from = if stored[1].is_some() { 1 } else { 2 };
+        let at = |i: usize| picks.get(i)?.as_ref().zip(axis).and_then(|(sel, axis)| station(app, sel, axis));
+        let first = at(from).zip(at(0)).is_some_and(|(limit, zero)| limit < zero);
+        order = if first == (from == 1) { [0, 1, 2] } else { [0, 2, 1] };
+    }
+    for ((label, _, kept), from) in PLACES.into_iter().zip(order) {
+        let (Some(Some(stored)), Some(pick)) = (stored.get(from), picks.get(from)) else { continue };
+        match (pick, inputs.iter_mut().find(|i| i.label == label)) {
+            (Some(pick), Some(input)) => {
+                extra.insert(shown_key(kept), json!({"pick": pick, "stored": stored}));
+                input.items = vec![pick.clone()];
+            }
+            _ => {
+                extra.insert(kept.into(), json!(stored));
+            }
+        }
+    }
+}
+
 fn ends_of(c: &[Continuity; 2]) -> [usize; 2] {
     c.map(|g| CONTINUITY.iter().position(|x| *x == g).unwrap_or(0))
 }
@@ -1060,8 +1260,18 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
         _ => return None,
     };
     let mut k = DeformBody::new(op);
+    k.rate = match &f.kind {
+        FeatureKind::TwistBody { rate: Some(rate), .. } => {
+            Some(Rate { per: shown_expr(&rate.per, ValueKind::Length), per_set: true, zero_at: shown_expr(&rate.zero_at, ValueKind::Unitless) })
+        }
+        // A steady twist is one at a rate over all of the bodies, from its picked zero.
+        FeatureKind::TwistBody { zero: Some(_), length, .. } => {
+            Some(Rate { per: shown_expr(length, ValueKind::Length), per_set: true, ..Rate::default() })
+        }
+        _ => None,
+    };
     k.mode = if set_round { BendMode::Interactive } else { BendMode::Explicit };
-    let mut inputs = inputs(op, k.mode);
+    let mut inputs = inputs(op, k.mode, k.rate.is_some());
     let mut extra = Map::new();
     if let Some(input) = inputs.first_mut() {
         input.items = bodies.iter().map(|b| Sel::Body { name: b.0.clone() }).collect();
@@ -1072,10 +1282,11 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
         extra.insert(RING_DIR.into(), d);
     }
     let run = match &f.kind {
-        FeatureKind::TwistBody { zero: Some(zero), first_limit, second_limit, length, .. } => {
-            let places = [("zero", Some(zero)), ("first_limit", first_limit.as_ref()), ("second_limit", second_limit.as_ref())];
-            let places = places.into_iter().filter_map(|(key, at)| Some((key.to_string(), json!(at?)))).collect();
-            k.steady = Some(SteadyTwist { length: shown_expr(length, ValueKind::Length), places });
+        FeatureKind::TwistBody { zero, first_limit, second_limit, range, .. } if k.rate.is_some() => {
+            refill_places(app, [zero.as_ref(), first_limit.as_ref(), second_limit.as_ref()], range.is_none(), &mut inputs, &mut extra);
+            if let Some(range) = range {
+                [k.start, k.end] = [&range.start, &range.end].map(|e| shown_expr(e, ValueKind::Length));
+            }
             None
         }
         FeatureKind::TwistBody { start, length, range, .. } => Some((start.as_ref(), length, range)),

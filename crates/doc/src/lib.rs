@@ -369,7 +369,7 @@ pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{
     BendPlaneAt, BendRingAt, bend_direction, bend_plane, bend_radius, bend_ring, bend_ring_box, bend_run, box_along, lattice_guides, lattice_options,
-    longest_side, place_across, placed_axis, plane_turned, ring_across, thinnest_is_second,
+    longest_side, place_across, placed_axis, plane_turned, ring_across, thinnest_is_second, twist_ends, twist_from_zero,
 };
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};

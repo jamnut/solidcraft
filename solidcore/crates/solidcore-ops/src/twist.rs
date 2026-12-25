@@ -130,6 +130,19 @@ fn twist_map(options: &TwistOptions, cover: [f64; 2]) -> Result<TwistMap> {
     .map_err(status)
 }
 
+/// How far along the axis through `origin` along `axis` the plane square to it that `place` gives
+/// lies: where a caller that works out a twist's own range finds a picked zero or end.
+///
+/// # Errors
+///
+/// [`Error::Refused`] for a place that is not finite or not square to the axis.
+pub fn twist_station(origin: [f64; 3], axis: [f64; 3], place: &Limit) -> Result<f64> {
+    station(origin, axis, place).map_err(|_| Error::Refused {
+        operation: "twist",
+        reason: "a picked place must be a plane or line square to the twist's axis, or a point",
+    })
+}
+
 /// The planes to split a body's faces at, inside the box `lo`..`hi`: the start and end planes
 /// of the twist that the body reaches past on both sides ([`TwistMap::cut_planes`]); none when
 /// it reaches past neither.

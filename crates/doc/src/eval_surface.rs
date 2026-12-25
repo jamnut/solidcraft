@@ -2058,6 +2058,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             zero,
             first_limit,
             second_limit,
+            rate,
             rigid,
         } => {
             let ang = val(vals, angle, Kind::Angle)?;
@@ -2073,45 +2074,81 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             // A steady twist turns evenly about its zero; its ends lie past the body or at its limits.
             let profile = match zero {
-                Some(_) => kernel::services::twist::Law::even(),
-                None => crate::expr::twist_law::twist_profile(vals, continuity, formula.as_deref())?,
+                Some(_) if rate.is_none() => kernel::services::twist::Law::even(),
+                _ => crate::expr::twist_law::twist_profile(vals, continuity, formula.as_deref())?,
             };
             let zero = match zero {
                 Some(z) => deform_places(doc, vals, st, f.component, "Twist: the zero", [z])?.into_iter().next(),
                 None => None,
             };
             let limits = deform_places(doc, vals, st, f.component, "Twist: a limit", [first_limit, second_limit].into_iter().flatten())?;
-            if zero.is_none() && !limits.is_empty() {
+            if rate.is_some() && range.is_none() {
+                return Err(DocError::Invalid("Twist: a rate needs the range it runs over".into()));
+            }
+            if rate.is_none() && zero.is_none() && !limits.is_empty() {
                 return Err(DocError::Invalid("Twist: limits stop a steady twist only: pick where it turns by nothing too".into()));
             }
-            if zero.is_some() && range.is_some() {
+            if rate.is_none() && zero.is_some() && range.is_some() {
                 return Err(DocError::Invalid("Twist: a steady twist runs over the whole body or between its limits, not between insets".into()));
             }
             // The axis line, in the feature's component frame.
             let line = deform_axis_line(doc, vals, f, st, axis, "Twist")?;
-            let (axis_dir, first, len) = deform_run(doc, vals, f, st, bodies, line, (start.as_ref(), length), range.as_ref(), "Twist")?;
-            let comp_world = doc.component_transform(f.component);
-            let twist_options = |to_body_point: &dyn Fn(Vec3) -> Vec3,
-                                 to_body_vec: &dyn Fn(Vec3) -> Vec3|
-             -> Result<kernel::services::twist::TwistOptions> {
-                let (o, a) = (to_body_point(first), to_body_vec(axis_dir));
-                let arr = |v: Vec3| [v.x, v.y, v.z];
-                let place = |l: &BendLimitAt| match *l {
-                    BendLimitAt::Plane(o, n) => kernel::services::twist::Limit::Plane { origin: arr(to_body_point(o)), normal: arr(to_body_vec(n)) },
-                    BendLimitAt::Line(o, d) => kernel::services::twist::Limit::Line { origin: arr(to_body_point(o)), dir: arr(to_body_vec(d)) },
-                    BendLimitAt::Point(p) => kernel::services::twist::Limit::Point { at: arr(to_body_point(p)) },
-                };
-                Ok(kernel::services::twist::TwistOptions {
-                    origin: arr(o),
-                    axis: arr(a),
-                    length: len,
-                    angle: ang,
-                    profile: profile.clone(),
-                    tolerance: tol,
-                    zero: zero.as_ref().map(place),
-                    limits: limits.iter().map(place).collect(),
-                })
+            let arr = |v: Vec3| [v.x, v.y, v.z];
+            let place_with = |l: &BendLimitAt, point: &dyn Fn(Vec3) -> Vec3, vec: &dyn Fn(Vec3) -> Vec3| match *l {
+                BendLimitAt::Plane(o, n) => kernel::services::twist::Limit::Plane { origin: arr(point(o)), normal: arr(vec(n)) },
+                BendLimitAt::Line(o, d) => kernel::services::twist::Limit::Line { origin: arr(point(o)), dir: arr(vec(d)) },
+                BendLimitAt::Point(p) => kernel::services::twist::Limit::Point { at: arr(point(p)) },
             };
+            let (axis_dir, first, len, ang, profile, zero, limits) = if let (Some(rate), Some(range)) = (rate, range) {
+                let (origin, dir, ends) = deform_ends(doc, vals, f, st, bodies, line, range, "Twist")?;
+                let station = |l: &BendLimitAt| {
+                    kernel::services::twist::twist_station(arr(origin), arr(dir), &place_with(l, &|p| p, &|v| v))
+                        .map_err(|e| DocError::Invalid(format!("Twist: {e}")))
+                };
+                // `limits` leaves out the ones not picked, first to last.
+                let mut at = limits.iter().map(station);
+                let mut ends_at = [None, None];
+                for (slot, picked) in ends_at.iter_mut().zip([first_limit, second_limit]) {
+                    if picked.is_some() {
+                        *slot = at.next().transpose()?;
+                    }
+                }
+                let (lo, hi) = twist_ends(ends, ends_at);
+                let (start, len) = inset_run((lo, hi), [val(vals, &range.start, Kind::Length)?, val(vals, &range.end, Kind::Length)?], "Twist")?;
+                let per = val(vals, &rate.per, Kind::Length)?;
+                if !(per.is_finite() && per > 1e-9) {
+                    return Err(DocError::Invalid("Twist: the length the angle is turned over must be above zero".into()));
+                }
+                let zero_at = match &zero {
+                    Some(z) => (station(z)? - start) / len,
+                    None => val(vals, &rate.zero_at, Kind::Unitless)? / 100.0,
+                };
+                let there = twist_from_zero(|u| profile.value(u), zero_at)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| DocError::Invalid("Twist: where it turns by nothing must be a finite share of its length".into()))?;
+                // Turned back by what the twist has turned at its zero, all the way along.
+                let law = if there == 0.0 { profile } else { profile.minus(kernel::services::twist::Law::constant(there)) };
+                (dir, origin + dir * start, len, ang * len / per, law, None, Vec::new())
+            } else {
+                let (dir, first, len) = deform_run(doc, vals, f, st, bodies, line, (start.as_ref(), length), range.as_ref(), "Twist")?;
+                (dir, first, len, ang, profile, zero, limits)
+            };
+            let comp_world = doc.component_transform(f.component);
+            let twist_options =
+                |to_body_point: &dyn Fn(Vec3) -> Vec3, to_body_vec: &dyn Fn(Vec3) -> Vec3| -> Result<kernel::services::twist::TwistOptions> {
+                    let (o, a) = (to_body_point(first), to_body_vec(axis_dir));
+                    let place = |l: &BendLimitAt| place_with(l, to_body_point, to_body_vec);
+                    Ok(kernel::services::twist::TwistOptions {
+                        origin: arr(o),
+                        axis: arr(a),
+                        length: len,
+                        angle: ang,
+                        profile: profile.clone(),
+                        tolerance: tol,
+                        zero: zero.as_ref().map(place),
+                        limits: limits.iter().map(place).collect(),
+                    })
+                };
             carry_rigid(doc, st, f, rigid, bodies, "Twist", twist_options, kernel::twist_carry)?;
             for name in bodies {
                 let i = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
@@ -2477,6 +2514,70 @@ pub fn placed_axis(u: Vec3, offset: [f64; 3], tilt: [f64; 2]) -> (Vec3, Vec3) {
     (a * offset[0] + b * offset[1] + u * offset[2], a * s2 + (u * c1 - b * s1) * c2)
 }
 
+/// Where a twist at a rate is measured from along its axis: the bodies' ends, or the places picked
+/// for them (`picked`, the first and the last), in order.
+#[must_use]
+pub fn twist_ends((lo, hi): (f64, f64), picked: [Option<f64>; 2]) -> (f64, f64) {
+    let (a, b) = (picked[0].unwrap_or(lo), picked[1].unwrap_or(hi));
+    // Only two picks may be the wrong way round: one past the bodies leaves nothing to twist.
+    if picked.iter().all(Option::is_some) && a > b { (b, a) } else { (a, b) }
+}
+
+/// The share of a twist's turn, as its `law` gives it, at its zero, `at` of the way along its range
+/// (0 its start, 1 its end): what is taken off all along so that it turns by nothing there. Before
+/// the start and past the end the count goes on evenly, at the twist's rate.
+pub fn twist_from_zero(law: impl Fn(f64) -> Option<f64>, at: f64) -> Option<f64> {
+    let within = at.clamp(0.0, 1.0);
+    Some(law(within)? + at - within)
+}
+
+/// Where a range starts and how long it is, `insets` inside the ends `lo` and `hi`.
+fn inset_run((lo, hi): (f64, f64), insets: [f64; 2], feature: &str) -> Result<(f64, f64)> {
+    let start = lo + insets[0];
+    let len = hi - insets[1] - start;
+    if !start.is_finite() {
+        return Err(DocError::Invalid(format!("{feature}: the start must be a finite distance")));
+    }
+    if !(len.is_finite() && len > 1e-9) {
+        return Err(DocError::Invalid(format!("{feature}: the start and end insets leave nothing of the bodies' {:.3} mm", hi - lo)));
+    }
+    Ok((start, len))
+}
+
+/// The axis of a twist or taper with a `range`: a point on it, its unit direction, and where the
+/// bodies start and end along it from that point.
+#[allow(clippy::too_many_arguments)]
+fn deform_ends(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    bodies: &[crate::BodyName],
+    (origin, dir): (Vec3, Vec3),
+    range: &crate::DeformRange,
+    feature: &str,
+) -> Result<(Vec3, Vec3, (f64, f64))> {
+    if bodies.is_empty() {
+        return Err(DocError::Invalid(format!("{feature}: no bodies")));
+    }
+    let names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    let around = bend_ring_box(doc, st, f.component, &names)?;
+    let origin = if range.centred { (around.0 + around.1) * 0.5 } else { origin };
+    let (origin, dir) = match range.placement.as_ref().filter(|_| range.centred) {
+        Some(p) => {
+            let offset = [val(vals, &p.offset_1, Kind::Length)?, val(vals, &p.offset_2, Kind::Length)?, val(vals, &p.offset_3, Kind::Length)?];
+            let tilt = [val(vals, &p.tilt_1, Kind::Angle)?, val(vals, &p.tilt_2, Kind::Angle)?];
+            if offset.iter().chain(&tilt).any(|v| !v.is_finite()) {
+                return Err(DocError::Invalid(format!("{feature}: the axis's offsets and tilts must be finite")));
+            }
+            let (by, dir) = placed_axis(dir, offset, tilt);
+            (origin + by, dir)
+        }
+        None => (origin, dir),
+    };
+    Ok((origin, dir, box_along(around, origin, dir)))
+}
+
 /// Where a twist or taper runs, in the feature's component frame: the axis's unit direction, the
 /// point of the axis it starts at and its length. By `range` measured from the bodies' ends,
 /// else `along`: the start from the axis's own origin (none is at it), and the length.
@@ -2494,30 +2595,8 @@ fn deform_run(
 ) -> Result<(Vec3, Vec3, f64)> {
     let finite = |v: f64| if v.is_finite() { Ok(v) } else { Err(DocError::Invalid(format!("{feature}: the start must be a finite distance"))) };
     if let Some(range) = range {
-        if bodies.is_empty() {
-            return Err(DocError::Invalid(format!("{feature}: no bodies")));
-        }
-        let names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
-        let around = bend_ring_box(doc, st, f.component, &names)?;
-        let origin = if range.centred { (around.0 + around.1) * 0.5 } else { origin };
-        let (origin, dir) = match range.placement.as_ref().filter(|_| range.centred) {
-            Some(p) => {
-                let offset = [val(vals, &p.offset_1, Kind::Length)?, val(vals, &p.offset_2, Kind::Length)?, val(vals, &p.offset_3, Kind::Length)?];
-                let tilt = [val(vals, &p.tilt_1, Kind::Angle)?, val(vals, &p.tilt_2, Kind::Angle)?];
-                if offset.iter().chain(&tilt).any(|v| !v.is_finite()) {
-                    return Err(DocError::Invalid(format!("{feature}: the axis's offsets and tilts must be finite")));
-                }
-                let (by, dir) = placed_axis(dir, offset, tilt);
-                (origin + by, dir)
-            }
-            None => (origin, dir),
-        };
-        let (lo, hi) = box_along(around, origin, dir);
-        let start = finite(lo + val(vals, &range.start, Kind::Length)?)?;
-        let len = hi - val(vals, &range.end, Kind::Length)? - start;
-        if !(len.is_finite() && len > 1e-9) {
-            return Err(DocError::Invalid(format!("{feature}: the start and end insets leave nothing of the bodies' {:.3} mm", hi - lo)));
-        }
+        let (origin, dir, ends) = deform_ends(doc, vals, f, st, bodies, (origin, dir), range, feature)?;
+        let (start, len) = inset_run(ends, [val(vals, &range.start, Kind::Length)?, val(vals, &range.end, Kind::Length)?], feature)?;
         return Ok((dir, origin + dir * start, len));
     }
     let start = match along.0 {

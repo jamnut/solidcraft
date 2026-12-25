@@ -44,7 +44,8 @@ name appears for about two seconds.
 |---|---|---|
 | Twist, Taper | At the start of the axis | Start inset |
 | Twist, Taper | At the end of the axis | End inset |
-| Twist | On the ring around the end | Angle |
+| Twist | On the ring, at the end that turns further | Angle |
+| Twist | On the arm that stands out from the axis | Zero position |
 | Taper | On the ring around the end | End scale |
 | Bend | On the small cross where the bend starts | Start inset |
 | Bend | On the small cross where the bend ends | End inset |
@@ -137,11 +138,14 @@ although the picture looks right. See [Limits and troubleshooting](#limits-and-t
 1. Choose **Twist Body** and select one or more bodies.
 2. The axis runs along the longest side of the body. For another direction, pick an axis, an edge or a
    sketch line under **Direction**.
-3. Drag the point on the ring to set the **Angle**.
-4. To twist only part of the body, drag the start and end points along the axis.
-5. To move or tilt the axis, click it and use the gizmo.
-6. If the twist should start or end softly, change **Ease at start** and **Ease at end**.
-7. Click **OK**.
+3. Drag the point on the ring to set the **Angle**. The line below the fields shows how far the body
+   turns in all.
+4. To keep another place than the start still, drag the point on the arm along the axis. In the middle,
+   the two ends turn in opposite directions.
+5. To twist only part of the body, drag the start and end points along the axis.
+6. To move or tilt the axis, click it and use the gizmo.
+7. If the twist should start or end softly, change **Ease at start** and **Ease at end**.
+8. Click **OK**.
 
 ### Taper a body
 
@@ -200,14 +204,19 @@ clear it and pick another.
 |---|---|---|---|
 | **Start inset** | Both | 0 mm | How far inside the first end of the body the change starts. |
 | **End inset** | Both | 0 mm | How far inside the other end it stops. |
-| **Angle** (Twist only) | Both | 90 deg | How far the end is turned. A negative angle turns the other way. |
+| **Angle** (Twist only) | Both | 90 deg | How far the body turns over the length in **Over each**. A negative angle turns the other way. |
+| **Over each** (Twist only) | Both | Length of the body | The length the angle is turned over. See [Rate and zero](#rate-and-zero-twist). |
+| **Zero position (%)** (Twist only) | Both | 0 | The place that does not turn: 0 is the start of the twist, 50 its middle, 100 its end. |
+| **Zero (optional)** (Twist only) | Explicit | None | Pick the place that does not turn instead. |
+| **Start limit (optional)**, **End limit (optional)** (Twist only) | Explicit | None | Places to measure the insets from, instead of the ends of the body. |
 | **End scale** (Taper only) | Both | 0.5 | The size of the end compared with the start. 0.5 is half the size, 1 is no change, 2 is double. It must be above zero. |
 | **Scale only along (optional)** (Taper only) | Both | None | Scales in this one direction only. With nothing picked, both directions across the axis are scaled. |
 | **Ease at start** | Both | Even (G0) | How the change begins. See below. |
 | **Ease at end** | Both | Even (G0) | How the change stops. See below. |
 
-Before the start, the body stays as it was. Past the end, it keeps the full change: a twisted body
-continues at the end angle, and a tapered body continues at the end scale. The exception is a
+Before the start, the body stays as it was, or for a twist with another zero, at the angle it has at
+the start. Past the end, it keeps the full change: a twisted body
+continues at the angle it has there, and a tapered body continues at the end scale. The exception is a
 **Formula** that is not 0 at the start: the body before the start then takes the change it begins with.
 
 **The Ease menus**
@@ -254,12 +263,25 @@ at that place: 0 is no change, and 1 is the full Angle or End scale.
 You can use `sin`, `cos`, `tan`, `exp`, `ln`, `log`, `sqrt`, `sinh`, `cosh`, `tanh`, `atan`, `asinh`,
 `pow` and `^`. Plain numbers inside `sin`, `cos` and `tan` are degrees.
 
-**A steady twist**
+#### Rate and zero (Twist)
 
-A twist can also turn at a steady rate from a picked place, the *zero*, over the whole body or between
-two limits. The dialog cannot make one yet. Edit Feature opens one with its **Angle**, the length it turns
-that angle over (**Over each**) and its **Tolerance**. The zero and the limits stay as they are. It has no
-insets, no Ease menus, no formula, no points in the view and no fast preview.
+A twist is set by its rate: the **Angle** it turns **Over each** length along the axis. A new twist takes
+the length of the body, so the angle is what the whole body turns. That length is a fixed value. If the
+body gets longer later, the rate stays the same and the longer body turns further.
+
+- **How far it turns in all** is shown below the fields. It depends on the length that is twisted, so an
+  inset makes it smaller.
+- **The zero** is the place that does not turn. Moving it does not change the shape, it only turns the
+  finished body around the axis.
+- **Ease and formula** change how the turn is spread along the axis, not how far the body turns in all.
+  With a formula that does not run from 0 to 1, the total is different.
+
+In Explicit mode you can also pick the zero and the two limits. Each can be a plane or flat face square
+to the axis, an edge or line that is square to it, or a point. A picked zero may also lie outside the
+part that is twisted.
+
+A twist that was saved with one angle for the whole body still opens and works that way. It has only
+the **Angle**, which is how far its end is turned, and no zero.
 
 ### Bend
 
@@ -420,6 +442,10 @@ and enter 0.
 
 **"the start and end insets leave nothing of the bodies' … mm"**
 Together, the insets are as long as the body or longer. Reduce **Start inset** or **End inset**.
+
+**"a picked place must be a plane or line square to the twist's axis, or a point"**
+In Twist, a picked zero or limit runs at a slant to the axis. Pick a plane or line square to it, or a
+point.
 
 **"both limits are on the same side of the bend axis"**
 In Bend's Explicit mode, the picked axis does not lie over the part that bends. Reduce **Start inset** or

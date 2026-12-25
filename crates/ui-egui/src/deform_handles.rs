@@ -4,7 +4,9 @@
 //! ends (dragged along the axis), and at the end a ring with a dot for the twist's angle (dragged
 //! round) or the taper's end size (dragged out from the axis, the end ring shows it). Interactive,
 //! a click on the axis shows the move gizmo's arrows and rings where it passes the bodies' middle:
-//! they move the axis off the middle and tilt it ([`Placed`]).
+//! they move the axis off the middle and tilt it ([`Placed`]). Twist's ring is at the end that turns
+//! further, and an arm out from the axis shows where it turns by nothing, with a dot that slides it
+//! along the range unless that place is picked.
 //!
 //! Bend, Interactive: the neutral plane, faint, with its middle line bent as the bodies are. The dot
 //! on the line's end sets the bend: it runs along the arc that end takes, straight out of the plane
@@ -22,7 +24,7 @@
 //! names its field for a moment ([`brief_tip`]).
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_deform_body::{BendMode, BendView, DIRECTION, DeformBody, Op, Placed, Range, bend_view, degrees, range};
+use crate::dialogs_deform_body::{BendMode, BendView, DIRECTION, DeformBody, Op, Placed, Range, Twist, bend_view, degrees, profile, range};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::viewport::Proj;
 use cad_geom::det::{self, DetMath};
@@ -79,8 +81,12 @@ fn shown(app: &SolveApp, d: &Dialog) -> Option<Shown> {
     let mut grips = vec![("deform:start", s), ("deform:end", e)];
     match k.op {
         Op::Twist => {
-            let a = value(app, &k.angle, ValueKind::Angle).unwrap_or(0.0);
-            grips.push(("deform:angle", e + (e1 * det::cos(a) + e2 * det::sin(a)) * (g.reach * TWIST_RING)));
+            let first = g.twist.is_some_and(|t| t.first());
+            let a = g.twist.map_or(0.0, |t| t.far());
+            grips.push(("deform:angle", if first { s } else { e } + (e1 * det::cos(a) + e2 * det::sin(a)) * (g.reach * TWIST_RING)));
+            if let Some((_, zero, false)) = g.twist.and_then(|t| t.rate) {
+                grips.push(("deform:zero", zero_arm(&g, zero, e1)[1]));
+            }
         }
         _ => {
             let sc = value(app, &k.scale, ValueKind::Unitless).unwrap_or(1.0);
@@ -89,6 +95,13 @@ fn shown(app: &SolveApp, d: &Dialog) -> Option<Shown> {
         }
     }
     Some(Shown::Range(g, grips))
+}
+
+/// The arm that shows where a twist turns by nothing: from the axis out, away from where the angle's
+/// arc starts.
+fn zero_arm(g: &Range, zero: f64, e1: Vec3) -> [Vec3; 2] {
+    let at = g.origin + g.dir * zero;
+    [at, at - e1 * (g.reach * TWIST_RING)]
 }
 
 /// The two directions across the axis the handles use: Taper's one way first, where it has one,
@@ -453,6 +466,7 @@ fn dot_label(app: &SolveApp, name: &str) -> &'static str {
         "deform:start" => tr!(app, "ui.deform_body.start"),
         "deform:end" => tr!(app, "ui.deform_body.end"),
         "deform:angle" => tr!(app, "ui.deform_body.angle"),
+        "deform:zero" => tr!(app, "ui.deform_body.zero_at"),
         "deform:scale" => tr!(app, "ui.deform_body.scale"),
         "deform:radius" => tr!(app, "ui.deform_body.radius"),
         _ => tr!(app, "ui.deform_body.bend"),
@@ -519,11 +533,19 @@ fn angle_near(q: Vec3, c: Vec3, e1: Vec3, e2: Vec3, near: f64) -> f64 {
     raw + turns * std::f64::consts::TAU
 }
 
+/// `rad` in steps of 5 degrees, or as it is while a drag is freed.
+fn stepped(rad: f64) -> f64 {
+    if crate::tool_modifiers::manipulator_free() { rad } else { ((rad.to_degrees() / 5.0).round() * 5.0).to_radians() }
+}
+
+/// The share of a twist's whole turn that the end with the angle's dot turns by.
+fn end_share(app: &SolveApp, k: &DeformBody, t: &Twist) -> f64 {
+    let u = if t.first() { 0.0 } else { 1.0 };
+    profile(app, k).and_then(|law| law(u)).map_or(0.0, |v| v[0] - t.there)
+}
+
 fn deg_text(rad: f64) -> String {
-    let mut deg = rad.to_degrees();
-    if !crate::tool_modifiers::manipulator_free() {
-        deg = (deg / 5.0).round() * 5.0;
-    }
+    let deg = stepped(rad).to_degrees();
     let text = format!("{deg:.1}");
     format!("{} deg", text.trim_end_matches('0').trim_end_matches('.'))
 }
@@ -582,12 +604,18 @@ fn range_handles(
     if let Some(from) = g.placed.as_ref().filter(|_| k.placing) {
         place_handles(app, ui, painter, proj, k, from, grips, step, len);
     }
-    let end = at(g.start + g.length);
+    let turned = g.twist.filter(|t| t.first()).is_some();
+    let end = at(if turned { g.start } else { g.start + g.length });
     let span = (g.bodies.1 - g.bodies.0).abs();
     match k.op {
         Op::Twist => {
             let r = g.reach * TWIST_RING;
-            let a = value(app, &k.angle, ValueKind::Angle).unwrap_or(0.0);
+            let a = g.twist.map_or(0.0, |t| t.far());
+            if let Some((_, zero, _)) = g.twist.and_then(|t| t.rate) {
+                let arm = polyline(proj, zero_arm(g, zero, e1).into_iter());
+                painter.add(Shape::line(arm.clone(), Stroke::new(3.5, HALO)));
+                painter.add(Shape::line(arm, Stroke::new(1.5, t.accent)));
+            }
             painter.add(Shape::line(circle(proj, end, e1, e2, r), Stroke::new(1.0, t.manipulator.gamma_multiply(0.5))));
             // The start's direction and the arc the end turns through.
             painter.add(Shape::line(polyline(proj, [end, end + e1 * r].into_iter()), thin));
@@ -619,19 +647,40 @@ fn range_handles(
             "deform:start" => {
                 if let Some(s) = crate::canvas::along(proj, p, g.origin, g.dir) {
                     let s = s.min(g.start + g.length - 0.01 * span);
-                    k.start = len(settled(s - g.bodies.0, 0.01 * span));
+                    k.start = len(settled(s - g.ends.0, 0.01 * span));
                 }
             }
             "deform:end" => {
                 if let Some(s) = crate::canvas::along(proj, p, g.origin, g.dir) {
                     let s = s.max(g.start + 0.01 * span);
-                    k.end = len(settled(g.bodies.1 - s, 0.01 * span));
+                    k.end = len(settled(g.ends.1 - s, 0.01 * span));
                 }
             }
             "deform:angle" => {
                 if let Some(q) = on_plane(proj, p, end, g.dir) {
-                    let now = value(app, &k.angle, ValueKind::Angle).unwrap_or(0.0);
-                    k.angle = deg_text(angle_near(q, end, e1, e2, now));
+                    let now = g.twist.map_or(0.0, |t| t.far());
+                    let to = angle_near(q, end, e1, e2, now);
+                    match g.twist.and_then(|t| Some((t, t.rate?.0))) {
+                        // The rate that turns this end that far: its share of the whole turn stays.
+                        Some((t, per)) => {
+                            if let Some(share) = Some(end_share(app, k, &t)).filter(|s| s.abs() > 1e-6) {
+                                k.angle = degrees(stepped(to) / share * per / g.length);
+                            }
+                        }
+                        None => k.angle = deg_text(to),
+                    }
+                }
+            }
+            "deform:zero" => {
+                let [_, out] = zero_arm(g, 0.0, e1);
+                if let Some(s) = crate::canvas::along(proj, p, out, g.dir)
+                    && let Some(rate) = &mut k.rate
+                {
+                    let share = ((s - g.start) / g.length).clamp(0.0, 1.0);
+                    let free = crate::tool_modifiers::manipulator_free();
+                    let stop = [0.0, 0.5, 1.0].into_iter().find(|to| !free && (share - to).abs() < 0.03);
+                    let percent = stop.map_or(if free { (share * 1000.0).round() / 10.0 } else { (share * 100.0).round() }, |to| to * 100.0);
+                    rate.zero_at = format!("{percent}");
                 }
             }
             "deform:scale" => {

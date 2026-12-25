@@ -2636,6 +2636,7 @@ impl Dialog {
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
                 // Curve/Lattice Deform needs no guide curves.
                 || (index == 1 && matches!(self.kind, Kind::LatticeBody(_)))
+                || crate::dialogs_deform_body::optional_pick(&self.kind, self.inputs[index].label)
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
@@ -7874,7 +7875,7 @@ pub(crate) fn plane_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Op
 
 /// The point a construction point pick stands for: the picked feature's by its id when the pick
 /// carries one (#28984), else by name.
-fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
+pub(crate) fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
     let Some(id) = feature else { return point_by_name(s, name) };
     crate::open_meshing::session_world(s).construct.iter().find(|c| c.feature == id).and_then(|c| match &c.geom {
         solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(*p),
@@ -9650,7 +9651,10 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     let Some(input) = d.inputs.get(index) else { return false };
-    if !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) {
+    if !input.items.is_empty()
+        || crate::dialogs_move::optional_pivot(&d.kind, index)
+        || crate::dialogs_deform_body::optional_pick(&d.kind, input.label)
+    {
         return false;
     }
     // A list parameter takes everything picked: `feature_commands` never falls back for it.
@@ -9765,16 +9769,17 @@ pub(crate) struct ModeDrafts {
 impl Dialog {
     /// Twist, Taper and Bend Body: shows the picks of the Explicit mode or of the Interactive one
     /// (`neutral`: with Bend's plane), each with what was picked while it was last shown.
-    pub(crate) fn deform_picks(&mut self, explicit: bool, neutral: bool) {
+    pub(crate) fn deform_picks(&mut self, explicit: bool, op: crate::dialogs_deform_body::Op, rated: bool) {
         use crate::dialogs_deform_body as bend;
         // Taper's own pick stays, after them.
         let wedge = self.inputs.iter().position(|i| i.label == bend::WEDGE).map(|at| self.inputs.remove(at));
         let rows = [
             (bend::DIRECTION, bend::DIRECTION_PICKS, !explicit),
             (bend::BEND_AXIS, bend::DIRECTION_PICKS, explicit),
-            (bend::NEUTRAL, bend::NEUTRAL_PICKS, explicit && neutral),
+            (bend::NEUTRAL, bend::NEUTRAL_PICKS, explicit && op == bend::Op::Bend),
         ];
-        for (label, accept, on) in rows {
+        let places = bend::PLACES.map(|(label, ..)| (label, bend::PLACE_PICKS, explicit && op == bend::Op::Twist && rated));
+        for (label, accept, on) in rows.into_iter().chain(places) {
             self.mode_drafts.pick(&mut self.inputs, &mut self.active, label, accept, on);
         }
         self.inputs.extend(wedge);
@@ -10045,7 +10050,7 @@ fn curve_point_at(app: &SolveApp, sketch: u64, curve: &str, at: Vec3) -> Option<
 }
 
 /// Where another sketch's point `id` is now, in the world.
-fn sketch_point_of_pick(s: &Session, sketch: u64, id: &str) -> Option<Vec3> {
+pub(crate) fn sketch_point_of_pick(s: &Session, sketch: u64, id: &str) -> Option<Vec3> {
     solidcraft_engine::doc::construct::sketch_point_position(&crate::open_meshing::session_world(s), sketch, id)
 }
 
@@ -14956,6 +14961,11 @@ fn geo_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option
         solidcraft_engine::doc::construct::GeoRef::Face { at, .. } => face_sel(s, *at),
         _ => None,
     }
+}
+
+/// A stored plane, face, line or point as the pick it stands for, if the view has one.
+pub(crate) fn place_pick(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
+    geo_sel(s, g).or_else(|| saved_pick(s, g))
 }
 
 /// Parting Draft's picked plane (`inputs`' first pick) as its command takes it; `None` with
