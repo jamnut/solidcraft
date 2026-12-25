@@ -340,9 +340,10 @@ fn negate(v: Sym) -> Sym {
     }
 }
 
-/// A bare number next to a law with units, in that unit's default (as `a + b` reads it).
-fn bare_as(v: Value, dims: Dims, d: Defaults) -> Law {
-    Law::constant(scale_bare(v, dims, d))
+/// A bare number next to a law with units, in that unit's default (as `a + b` reads it); refused
+/// when that unit has no default.
+fn bare_as(v: Value, dims: Dims, d: Defaults) -> Result<Law, DocError> {
+    scale_bare(v, dims, d).map(Law::constant)
 }
 
 fn sum(a: Sym, b: Sym, minus: bool, d: Defaults) -> Result<Sym, DocError> {
@@ -356,9 +357,9 @@ fn sum(a: Sym, b: Sym, minus: bool, d: Defaults) -> Result<Sym, DocError> {
     };
     let side = |s: Sym| match s {
         Sym::Num(x) => bare_as(x, dims, d),
-        Sym::Of(l, _) => l,
+        Sym::Of(l, _) => Ok(l),
     };
-    let (x, y) = (side(a), side(b));
+    let (x, y) = (side(a)?, side(b)?);
     Ok(Sym::Of(if minus { x.minus(y) } else { x.plus(y) }, dims))
 }
 
