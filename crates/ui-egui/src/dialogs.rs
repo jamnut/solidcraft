@@ -9779,7 +9779,8 @@ impl Dialog {
             (bend::NEUTRAL, bend::NEUTRAL_PICKS, explicit && op == bend::Op::Bend),
         ];
         let places = bend::PLACES.map(|(label, ..)| (label, bend::PLACE_PICKS, explicit && op == bend::Op::Twist && rated));
-        for (label, accept, on) in rows.into_iter().chain(places) {
+        let align = [bend::ALIGN, bend::SIDE].map(|label| (label, bend::ALIGN_PICKS, explicit && op == bend::Op::Twist && rated));
+        for (label, accept, on) in rows.into_iter().chain(places).chain(align) {
             self.mode_drafts.pick(&mut self.inputs, &mut self.active, label, accept, on);
         }
         self.inputs.extend(wedge);

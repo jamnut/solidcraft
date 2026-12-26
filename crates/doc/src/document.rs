@@ -1233,13 +1233,25 @@ pub struct DeformRange {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct TwistRate {
     /// The length `angle` is turned over.
-    #[walk(length = "Over each")]
+    #[walk(length = "Per")]
     pub per: Expr,
     /// Where it turns by nothing, in percent of the range from its start; the feature's `zero`, a
     /// picked place, goes before it.
     #[serde(default = "at_start", skip_serializing_if = "is_at_start")]
     #[walk(unitless = "Zero")]
     pub zero_at: Expr,
+    /// Turns the bodies into line with a line of the model instead of by `angle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<TwistAlign>,
+}
+
+/// What a twist lines up: the rate is the one whose turn at an end of the range ([`crate::twist_whole`]
+/// says which) makes `side` parallel to the line `to` by the least turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct TwistAlign {
+    pub to: AxisRef,
+    /// The direction of the untwisted bodies that is lined up.
+    pub side: AxisRef,
 }
 
 fn at_start() -> Expr {

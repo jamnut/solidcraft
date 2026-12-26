@@ -44,7 +44,7 @@ name appears for about two seconds.
 |---|---|---|
 | Twist, Taper | On the small cross where the change starts | Start inset |
 | Twist, Taper | On the small cross where it ends | End inset |
-| Twist | On the ring, at the end that turns further | Angle |
+| Twist | On the ring around the zero | Twist rate |
 | Twist | Directly on the axis | Zero position |
 | Taper | On the ring around the end | End scale |
 | Bend | On the small cross where the bend starts | Start inset |
@@ -138,10 +138,10 @@ although the picture looks right. See [Limits and troubleshooting](#limits-and-t
 1. Choose **Twist Body** and select one or more bodies.
 2. The axis runs along the longest side of the body. For another direction, pick an axis, an edge or a
    sketch line under **Direction**.
-3. Drag the point on the ring to set the **Angle**. The line below the fields shows how far the body
-   turns in all.
+3. Drag the point on the ring to set the **Twist rate**, the angle for each length in **Per**. The line
+   below the fields shows how far the body turns in all.
 4. To keep another place than the start still, drag the point on the axis along it. In the middle, the
-   two ends turn in opposite directions.
+   two ends turn in opposite directions. The ring goes with it.
 5. To twist only part of the body, drag the points on the two small crosses along the axis.
 6. To move or tilt the axis, click it and use the gizmo.
 7. If the twist should start or end softly, change **Ease at start** and **Ease at end**.
@@ -204,11 +204,13 @@ clear it and pick another.
 |---|---|---|---|
 | **Start inset** | Both | 0 mm | How far inside the first end of the body the change starts. |
 | **End inset** | Both | 0 mm | How far inside the other end it stops. |
-| **Angle** (Twist only) | Both | 90 deg | How far the body turns over the length in **Over each**. A negative angle turns the other way. |
-| **Over each** (Twist only) | Both | Length of the body | The length the angle is turned over. See [Rate and zero](#rate-and-zero-twist). |
+| **Twist rate** (Twist only) | Both | 90 deg | How far the body turns for each length in **Per**. A negative angle turns the other way. |
+| **Per** (Twist only) | Both | 1, 10, 100, … | The length the rate is given for. See [Rate and zero](#rate-and-zero-twist). |
 | **Zero position (%)** (Twist only) | Both | 0 | The place that does not turn: 0 is the start of the twist, 50 its middle, 100 its end. |
 | **Zero (optional)** (Twist only) | Explicit | None | Pick the place that does not turn instead. |
 | **Start limit (optional)**, **End limit (optional)** (Twist only) | Explicit | None | Places to measure the insets from, instead of the ends of the body. |
+| **Align to (optional)** (Twist only) | Explicit | None | Pick a line to turn the body into line with. It sets the twist rate. See [Align to](#align-to-twist). |
+| **Side to align (optional)** (Twist only) | Explicit | The widest side | The side of the body that is lined up. |
 | **End scale** (Taper only) | Both | 0.5 | The size of the end compared with the start. 0.5 is half the size, 1 is no change, 2 is double. It must be above zero. |
 | **Scale only along (optional)** (Taper only) | Both | None | Scales in this one direction only. With nothing picked, both directions across the axis are scaled. |
 | **Ease at start** | Both | Even (G0) | How the change begins. See below. |
@@ -265,9 +267,10 @@ You can use `sin`, `cos`, `tan`, `exp`, `ln`, `log`, `sqrt`, `sinh`, `cosh`, `ta
 
 #### Rate and zero (Twist)
 
-A twist is set by its rate: the **Angle** it turns **Over each** length along the axis. A new twist takes
-the length of the body, so the angle is what the whole body turns. That length is a fixed value. If the
-body gets longer later, the rate stays the same and the longer body turns further.
+A twist is set by its rate: how far it turns for each length along the axis, for example 90 degrees per
+100 mm. The length in **Per** starts at the power of ten closest to the length of the body: 100 mm for a
+body of 120 mm, and 1000 mm for one of 750 mm. You can type any other length. It is a fixed value after
+that. If the body gets longer later, the rate stays the same and the longer body turns further.
 
 - **How far it turns in all** is shown below the fields. It depends on the length that is twisted, so an
   inset makes it smaller.
@@ -281,7 +284,27 @@ to the axis, an edge or line that is square to it, or a point. A picked zero may
 part that is twisted.
 
 A twist that was saved with one angle for the whole body still opens and works that way. It has only
-the **Angle**, which is how far its end is turned, and no zero.
+the **Angle**, which is how far its end is turned, and no zero. Its ring is at the end.
+
+#### Align to (Twist)
+
+In Explicit mode, the twist can turn the body until it lines up with something else, such as the part it
+is joined to. Pick a line under **Align to**: a straight edge, a construction axis or a sketch line. The
+twist rate is then worked out for you, and the dialog shows it. If the line moves later, the twist
+follows.
+
+- **Which end lines up:** the end of the twist that the line is at, or past. A line between the two ends
+  only gives the direction. Then the end that is further from the zero lines up.
+- **What is lined up:** the direction in which the body is widest across the axis, before the twist. A
+  body that does not stand along X, Y and Z, or one that is as wide as it is high, may need another
+  side. Pick an edge or a line that runs along it under **Side to align**.
+- **How far it turns:** by the smallest turn that makes the two parallel, never more than 90 degrees at
+  that end. The other end can turn further if the zero is closer to the end that lines up.
+
+In the view, the thin line on the ring is the side before the twist, and the highlighted line shows
+where it is turned to.
+
+The line cannot run along the axis.
 
 ### Bend
 

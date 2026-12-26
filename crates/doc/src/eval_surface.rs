@@ -2128,7 +2128,23 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .ok_or_else(|| DocError::Invalid("Twist: where it turns by nothing must be a finite share of its length".into()))?;
                 // Turned back by what the twist has turned at its zero, all the way along.
                 let law = if there == 0.0 { profile } else { profile.minus(kernel::services::twist::Law::constant(there)) };
-                (dir, origin + dir * start, len, ang * len / per, law, None, Vec::new())
+                let whole = match &rate.align {
+                    Some(align) => {
+                        let (to, along) = deform_axis_line(doc, vals, f, st, &align.to, "Twist: the line to align to")?;
+                        let side = deform_axis_line(doc, vals, f, st, &align.side, "Twist: the side to align")?.1;
+                        let by = kernel::services::twist::twist_align(arr(origin), arr(dir), arr(side), (arr(to), arr(along)))
+                            .map_err(|e| DocError::Invalid(format!("Twist: {e}")))?;
+                        twist_whole(|u| law.value(u), 0.0, (by.at - start) / len, by.turn).map(|v| v.1).filter(|v| v.is_finite()).ok_or_else(
+                            || {
+                                DocError::Invalid(
+                                    "Twist: neither end of this twist turns, so it cannot be aligned: change its zero or formula".into(),
+                                )
+                            },
+                        )?
+                    }
+                    None => ang * len / per,
+                };
+                (dir, origin + dir * start, len, whole, law, None, Vec::new())
             } else {
                 let (dir, first, len) = deform_run(doc, vals, f, st, bodies, line, (start.as_ref(), length), range.as_ref(), "Twist")?;
                 (dir, first, len, ang, profile, zero, limits)
@@ -2529,6 +2545,24 @@ pub fn twist_ends((lo, hi): (f64, f64), picked: [Option<f64>; 2]) -> (f64, f64) 
 pub fn twist_from_zero(law: impl Fn(f64) -> Option<f64>, at: f64) -> Option<f64> {
     let within = at.clamp(0.0, 1.0);
     Some(law(within)? + at - within)
+}
+
+/// The end of a twist's range (0 its start, 1 its end) that is lined up with a line passing the axis at
+/// the share `at` of the way along it, and the whole turn that turns that end by `turn`. `law` gives the
+/// shares and `there` is the one at its zero. A line at one of the ends or past it lines up that one,
+/// unless it is the zero; any other line, whichever turns further, so that nothing in the range turns by
+/// more than `turn`. `None` where neither end turns.
+pub fn twist_whole(law: impl Fn(f64) -> Option<f64>, there: f64, at: f64, turn: f64) -> Option<(f64, f64)> {
+    let shares = [law(0.0)? - there, law(1.0)? - there];
+    let turns = |share: f64| share.abs() > 1e-6;
+    // At an end to within a hundredth of the range.
+    let (end, share) = match shares {
+        [first, _] if at <= 0.01 && turns(first) => (0.0, first),
+        [_, last] if at >= 0.99 && turns(last) => (1.0, last),
+        [first, last] if first.abs() > last.abs() => (0.0, first),
+        [_, last] => (1.0, last),
+    };
+    turns(share).then(|| (end, turn / share))
 }
 
 /// Where a range starts and how long it is, `insets` inside the ends `lo` and `hi`.

@@ -7,7 +7,8 @@
 //! [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
-use solidcore::deform::twist_map::{box_cover, station};
+use solidcore::deform::twist_map::{align, box_cover, station};
+pub use solidcore::deform::twist_map::{widest_across, Aligned};
 use solidcore::deform::{deform_brep_naming, rigid_carry, DeformOptions, TwistMap};
 pub use solidcore::deform::{Continuity, Law, Limit};
 use solidcore_record::brep::Brep as Record;
@@ -140,6 +141,24 @@ pub fn twist_station(origin: [f64; 3], axis: [f64; 3], place: &Limit) -> Result<
     station(origin, axis, place).map_err(|_| Error::Refused {
         operation: "twist",
         reason: "a picked place must be a plane or line square to the twist's axis, or a point",
+    })
+}
+
+/// How far a twist about the axis through `origin` along `axis` must turn the direction `side` to
+/// line it up with `line` (a point of it and its direction), and where along the axis.
+///
+/// # Errors
+///
+/// [`Error::Refused`] when one of them is not finite or runs along the axis.
+pub fn twist_align(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    side: [f64; 3],
+    line: ([f64; 3], [f64; 3]),
+) -> Result<Aligned> {
+    align(origin, axis, side, line).map_err(|_| Error::Refused {
+        operation: "twist",
+        reason: "the line to align to and the side aligned must not run along the twist's axis",
     })
 }
 

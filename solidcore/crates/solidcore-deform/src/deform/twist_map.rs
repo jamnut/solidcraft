@@ -210,6 +210,103 @@ pub fn station(origin: [f64; 3], axis: [f64; 3], place: &Limit) -> Result<f64> {
     Ok(dot(combine(&[(1.0, at), (-1.0, origin)]), a))
 }
 
+/// A direction whose part square to the axis is shorter than this (of its unit length) runs along
+/// the axis: no turn about it aligns it.
+const ALONG_THE_AXIS: f64 = 1e-6;
+
+/// What turns a side of a body into line with a line of the model ([`align`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aligned {
+    /// The least turn (radians, right-handed about the axis, a quarter turn at most) that makes the
+    /// side parallel to the line, both seen along the axis.
+    pub turn: f64,
+    /// How far along the axis from its origin the line passes it.
+    pub at: f64,
+    /// The side's part square to the axis, a unit.
+    pub side: [f64; 3],
+    /// The side turned a quarter about the axis.
+    pub quarter: [f64; 3],
+}
+
+/// How far a twist about the axis through `origin` along `axis` must turn the direction `side` to
+/// line it up with the line through `line_origin` along `line_dir`, and where along the axis: where
+/// that line passes the axis closest.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite input, a zero axis, or a side or line with no
+/// direction square to the axis.
+pub fn align(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    side: [f64; 3],
+    (line_origin, line_dir): ([f64; 3], [f64; 3]),
+) -> Result<Aligned> {
+    if ![origin, axis, side, line_origin, line_dir]
+        .into_iter()
+        .all(finite3)
+    {
+        return Err(SolidError::invalid_input(OP, "a line is not finite"));
+    }
+    let a = unit(axis).ok_or_else(|| SolidError::invalid_input(OP, "the twist axis is zero"))?;
+    let square = |v: [f64; 3]| {
+        let v = unit(v)?;
+        let across = combine(&[(1.0, v), (-dot(v, a), a)]);
+        (norm(across) > ALONG_THE_AXIS).then_some((v, across))
+    };
+    let runs_along = || SolidError::invalid_input(OP, "a line to align runs along the twist axis");
+    let (_, s) = square(side).ok_or_else(runs_along)?;
+    let s = unit(s).ok_or_else(runs_along)?;
+    let (l, across) = square(line_dir).ok_or_else(runs_along)?;
+    let from = combine(&[(1.0, line_origin), (-1.0, origin)]);
+    // Along the line to where it is closest to the axis.
+    let t = -dot(from, across) / dot(across, across);
+    let at = dot(combine(&[(1.0, from), (t, l)]), a);
+    let turn = det::atan2(dot(cross(s, across), a), dot(s, across));
+    // A line runs both ways.
+    let (pi, quarter) = (std::f64::consts::PI, std::f64::consts::FRAC_PI_2);
+    let turn = if turn > quarter + PARALLEL_TO_ROUNDING {
+        turn - pi
+    } else if turn < PARALLEL_TO_ROUNDING - quarter {
+        turn + pi
+    } else {
+        turn
+    };
+    if !(turn.is_finite() && at.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "a line is not finite"));
+    }
+    Ok(Aligned {
+        turn,
+        at,
+        side: s,
+        quarter: cross(a, s),
+    })
+}
+
+/// The direction (a unit, square to `axis`) in which a box with sides `size` along X, Y and Z is
+/// widest across `axis`: along the side that reaches furthest square to it, the first of two as
+/// long. `None` for no axis or a box with no width across it.
+#[must_use]
+pub fn widest_across(axis: [f64; 3], size: [f64; 3]) -> Option<[f64; 3]> {
+    let a = unit(axis)?;
+    let [x, y, z] = size;
+    let mut widest: Option<(f64, [f64; 3])> = None;
+    for (side, size) in [
+        ([1.0, 0.0, 0.0], x),
+        ([0.0, 1.0, 0.0], y),
+        ([0.0, 0.0, 1.0], z),
+    ] {
+        let across = combine(&[(1.0, side), (-dot(side, a), a)]);
+        let reach = size.abs() * norm(across);
+        // Written so a NaN is left out.
+        let wider = reach > widest.map_or(0.0, |(most, _)| most * (1.0 + 1e-9));
+        if wider {
+            widest = Some((reach, across));
+        }
+    }
+    unit(widest?.1)
+}
+
 /// The stretch of the axis through `origin` along `axis` (from `origin`, as [`station`]
 /// measures) that the box `lo`..`hi` spans: its corners' least and greatest stations. A body
 /// inside the box lies within it.

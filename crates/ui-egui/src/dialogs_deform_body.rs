@@ -53,6 +53,14 @@ pub(crate) const PLACES: [(&str, &str, &str); 3] = [
 pub(crate) const PLACE_PICKS: crate::selection::Accept =
     PLANES | PLANAR_FACES | AXES | EDGES | CURVES | VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS;
 
+/// Explicit, a twist at a rate: the line it turns the bodies into line with instead of by an angle, and
+/// the side of them that is lined up.
+pub(crate) const ALIGN: &str = "Align to (optional)";
+pub(crate) const SIDE: &str = "Side to align (optional)";
+pub(crate) const ALIGN_PICKS: crate::selection::Accept = AXES | EDGES | CURVES;
+const KEPT_ALIGN: &str = "deform_align";
+const KEPT_SIDE: &str = "deform_align_side";
+
 /// Which of the three commands the dialog runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -145,8 +153,8 @@ pub struct DeformBody {
 pub struct Rate {
     /// The length `angle` is turned over.
     pub per: String,
-    /// Whether that was typed or stored: until then it is the bodies' length along the axis, so that
-    /// a new twist turns them by its angle from end to end.
+    /// Whether that was typed or stored: until then it is the power of ten nearest the bodies' length
+    /// along the axis.
     pub per_set: bool,
     /// Where it turns by nothing, in percent of the range from its start; a picked place goes before it.
     pub zero_at: String,
@@ -206,7 +214,10 @@ fn inputs(op: Op, mode: BendMode, rated: bool) -> Vec<SelInput> {
     let explicit = mode == BendMode::Explicit;
     let mut v = vec![SelInput::new("Bodies", BODIES, true), SelInput::new(if explicit { BEND_AXIS } else { DIRECTION }, DIRECTION_PICKS, false)];
     match op {
-        Op::Twist if explicit && rated => v.extend(PLACES.map(|(label, ..)| SelInput::new(label, PLACE_PICKS, false))),
+        Op::Twist if explicit && rated => {
+            v.extend(PLACES.map(|(label, ..)| SelInput::new(label, PLACE_PICKS, false)));
+            v.extend([ALIGN, SIDE].map(|label| SelInput::new(label, ALIGN_PICKS, false)));
+        }
         Op::Twist => {}
         Op::Taper => v.push(SelInput::new(WEDGE, AXES | EDGES | CURVES, false)),
         Op::Bend if explicit => v.push(SelInput::new(NEUTRAL, NEUTRAL_PICKS, false)),
@@ -314,22 +325,15 @@ pub(crate) struct Twist {
     pub there: f64,
     /// How far the start and the end turn.
     pub at_ends: (f64, f64),
+    /// Where along the axis its ring shows a turn, and that turn: a rate's angle at its zero, a whole
+    /// angle at the end, and an aligned side's turn at the end lined up.
+    pub ring: (f64, f64),
+    /// Lined up with a line: the side of the bodies that is and the direction a quarter turn on from it,
+    /// and the angle its rate comes to.
+    pub aligned: Option<([Vec3; 2], f64)>,
     /// At a rate: the length its angle is turned over, where along the axis it turns by nothing, and
     /// whether that is a picked place.
     pub rate: Option<(f64, f64, bool)>,
-}
-
-impl Twist {
-    /// Whether the start turns further than the end and so shows the angle better: clearly further, so
-    /// that a zero dragged about the middle does not swap the two.
-    pub fn first(&self) -> bool {
-        self.at_ends.0.abs() > 1.1 * self.at_ends.1.abs()
-    }
-
-    /// The turn at that end.
-    pub fn far(&self) -> f64 {
-        if self.first() { self.at_ends.0 } else { self.at_ends.1 }
-    }
 }
 
 /// Where the gizmo moves and tilts an axis from: the bodies' middle, the two directions square to
@@ -450,7 +454,11 @@ pub(crate) fn range(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: 
     let ends = solidcraft_engine::doc::twist_ends((lo, hi), [places[1], places[2]]);
     let start = ends.0 + inset(&k.start)?;
     let length = ends.1 - inset(&k.end)? - start;
-    let twist = if k.op == Op::Twist { twist_at(app, k, places[0], hi - lo, (start, length)) } else { None };
+    let aligned = if k.rate.is_some() && k.mode == BendMode::Explicit { aligned(app, inputs, extra, (origin, dir), b) } else { Some(None) };
+    let twist = match aligned {
+        Some(aligned) if k.op == Op::Twist => twist_at(app, k, places[0], aligned, hi - lo, (start, length)),
+        _ => None,
+    };
     let across = match crate::selection::items(inputs, 2).first() {
         _ if k.op != Op::Taper => None,
         Some(sel) => Some(unit(crate::dialogs::axis_of(app, sel)?.1)?),
@@ -462,6 +470,30 @@ pub(crate) fn range(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: 
         w => w,
     };
     Some(Range { origin, dir, start, length, reach: reach.max(1e-3 * (hi - lo).abs()).max(1e-3), bodies: (lo, hi), ends, twist, across, placed })
+}
+
+/// What an aligned twist lines up and by how much, for bodies in the box `b`; `Some(None)` where nothing
+/// is picked to align to, `None` where what is cannot be used.
+fn aligned(
+    app: &SolveApp,
+    inputs: &[SelInput],
+    extra: &Map<String, Value>,
+    (origin, dir): (Vec3, Vec3),
+    b: (Vec3, Vec3),
+) -> Option<Option<solidcraft_engine::kernel::services::twist::Aligned>> {
+    use solidcraft_engine::kernel::services::twist::{twist_align, widest_across};
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let (at, along) = match picked(inputs, ALIGN) {
+        Some(sel) => crate::dialogs::axis_of(app, sel)?,
+        None if extra.contains_key(KEPT_ALIGN) => kept_line(extra, KEPT_ALIGN)?,
+        None => return Some(None),
+    };
+    let side = match picked(inputs, SIDE) {
+        Some(sel) => arr(crate::dialogs::axis_of(app, sel)?.1),
+        None if extra.contains_key(KEPT_SIDE) => arr(vec3(extra.get(KEPT_SIDE)?.get("dir"))?),
+        None => widest_across(arr(dir), arr(b.1 - b.0))?,
+    };
+    twist_align(arr(origin), arr(dir), side, (arr(at), arr(along))).ok().map(Some)
 }
 
 /// The pick in the box `label`.
@@ -517,18 +549,27 @@ fn shown_key(kept: &str) -> String {
     format!("{kept}:shown")
 }
 
-/// The length a twist at a rate turns its angle over, as a field shows it: the bodies' `length` along
-/// the axis until one is given.
-fn per_text(rate: &Rate, length: f64) -> String {
-    if rate.per_set { rate.per.clone() } else { format!("{} mm", round(length)) }
+/// The length a twist at a rate turns its angle over, as a field shows it: the power of ten nearest the
+/// bodies' `length` along the axis until one is given.
+fn per_text(app: &SolveApp, rate: &Rate, length: f64) -> String {
+    if rate.per_set { rate.per.clone() } else { crate::length_input::nearest_decade(&app.session.doc, length) }
 }
 
 /// How the dialog's twist turns over the range `(start, length)` of bodies `whole` mm long, its zero
-/// picked `at` that far along the axis.
-fn twist_at(app: &SolveApp, k: &DeformBody, at: Option<f64>, whole: f64, (start, length): (f64, f64)) -> Option<Twist> {
+/// picked `at` that far along the axis, `aligned` as [`aligned`] says.
+fn twist_at(
+    app: &SolveApp,
+    k: &DeformBody,
+    at: Option<f64>,
+    aligned: Option<solidcraft_engine::kernel::services::twist::Aligned>,
+    whole: f64,
+    (start, length): (f64, f64),
+) -> Option<Twist> {
     let angle = amount(app, k)?;
-    let Some(rate) = &k.rate else { return Some(Twist { whole: angle, there: 0.0, at_ends: (0.0, angle), rate: None }) };
-    let per = value(app, &per_text(rate, whole), ValueKind::Length).filter(|p| *p > 1e-9)?;
+    let Some(rate) = &k.rate else {
+        return Some(Twist { whole: angle, there: 0.0, at_ends: (0.0, angle), ring: (start + length, angle), aligned: None, rate: None });
+    };
+    let per = value(app, &per_text(app, rate, whole), ValueKind::Length).filter(|p| *p > 1e-9)?;
     if length <= 1e-9 {
         return None;
     }
@@ -539,9 +580,17 @@ fn twist_at(app: &SolveApp, k: &DeformBody, at: Option<f64>, whole: f64, (start,
     };
     let law = profile(app, k)?;
     let there = solidcraft_engine::doc::twist_from_zero(|u| law(u).map(|v| v[0]), zero)?;
-    let turn = angle * length / per;
+    let zero_at = start + zero * length;
+    let (turn, ring, aligned) = match aligned {
+        Some(by) => {
+            let (end, turn) = solidcraft_engine::doc::twist_whole(|u| law(u).map(|v| v[0]), there, (by.at - start) / length, by.turn)?;
+            let ways = [by.side, by.quarter].map(|[x, y, z]| Vec3::new(x, y, z));
+            (turn, (start + end * length, by.turn), Some((ways, turn * per / length)))
+        }
+        None => (angle * length / per, (zero_at, angle), None),
+    };
     let at_ends = (turn * (law(0.0)?[0] - there), turn * (law(1.0)?[0] - there));
-    Some(Twist { whole: turn, there, at_ends, rate: Some((per, start + zero * length, at.is_some())) })
+    Some(Twist { whole: turn, there, at_ends, ring, aligned, rate: Some((per, zero_at, at.is_some())) })
 }
 
 /// The share of a twist or taper at each place along its range, from 0 to 1, and how fast it changes.
@@ -809,7 +858,7 @@ pub(crate) fn switch_mode(d: &mut crate::dialogs::Dialog, to: BendMode) {
 
 /// Whether the dialog makes its feature without a pick in the box `label`.
 pub(crate) fn optional_pick(kind: &Kind, label: &str) -> bool {
-    matches!(kind, Kind::DeformBody(_)) && PLACES.iter().any(|(place, ..)| *place == label)
+    matches!(kind, Kind::DeformBody(_)) && ([ALIGN, SIDE].contains(&label) || PLACES.iter().any(|(place, ..)| *place == label))
 }
 
 /// The open Twist, Taper or Bend dialog's mode; `None` for any other dialog.
@@ -834,6 +883,8 @@ pub(crate) fn kept_key(label: &str) -> Option<&'static str> {
         NEUTRAL => Some(KEPT_NEUTRAL),
         DIRECTION => Some(RING_DIR),
         WEDGE => Some(KEPT_DIRECTION),
+        ALIGN => Some(KEPT_ALIGN),
+        SIDE => Some(KEPT_SIDE),
         _ => PLACES.iter().find(|(place, ..)| *place == label).map(|(.., kept)| *kept),
     }
 }
@@ -875,16 +926,21 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut DeformBody, inputs
 /// The rate of a twist, how far that turns the bodies, and where it turns by nothing.
 fn rate_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut DeformBody, inputs: &[SelInput], extra: &Map<String, Value>) -> bool {
     let now = range(app, k, inputs, extra);
-    let turns = now.as_ref().and_then(|g| g.twist).map(|t| degrees(t.at_ends.1 - t.at_ends.0));
+    let twist = now.as_ref().and_then(|g| g.twist);
+    let turns = twist.map(|t| degrees(t.at_ends.1 - t.at_ends.0));
     let Some(rate) = &mut k.rate else { return false };
     if let Some(g) = now.filter(|_| !rate.per_set) {
-        rate.per = per_text(rate, g.bodies.1 - g.bodies.0);
+        rate.per = per_text(app, rate, g.bodies.1 - g.bodies.0);
     }
     let was = rate.per.clone();
-    let mut enter = host.show([
-        Field::expr("deform_angle", tr!(app, "ui.deform_body.angle"), &mut k.angle, ""),
-        Field::expr("deform_per_length", tr!(app, "ui.deform_body.per_length"), &mut rate.per, ""),
-    ]);
+    let mut enter = false;
+    if picked(inputs, ALIGN).is_none() && !(k.mode == BendMode::Explicit && extra.contains_key(KEPT_ALIGN)) {
+        enter |= host.show([Field::expr("deform_angle", tr!(app, "ui.deform_body.rate"), &mut k.angle, "")]);
+    } else if let Some((_, angle)) = twist.and_then(|t| t.aligned) {
+        // The line picked sets it.
+        enter |= host.show([Field::hint("deform_align_note", &tr!(app, "ui.deform_body.align_note", angle = &degrees(angle)))]);
+    }
+    enter |= host.show([Field::expr("deform_per_length", tr!(app, "ui.deform_body.per_length"), &mut rate.per, "")]);
     rate.per_set |= rate.per != was;
     if let Some(turns) = turns {
         enter |= host.show([Field::hint("deform_turns_note", &tr!(app, "ui.deform_body.turns_note", angle = &turns))]);
@@ -1127,12 +1183,22 @@ pub fn commands(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: &Map
                     json!(rate.per)
                 } else {
                     let g = range(app, k, inputs, extra).ok_or_else(|| tr!(app, "ui.deform_body.pick_axis").to_string())?;
-                    json!(per_text(rate, g.bodies.1 - g.bodies.0))
+                    json!(per_text(app, rate, g.bodies.1 - g.bodies.0))
                 };
                 if k.mode == BendMode::Explicit {
                     for (label, key, kept) in PLACES {
                         if let Some(place) = place_arg(app, inputs, extra, label, kept)? {
                             p[key] = place;
+                        }
+                    }
+                    let line = |label: &str, kept: &str| match picked(inputs, label) {
+                        Some(sel) => followed_axis(app, sel).map(Some),
+                        None => Ok(extra.get(kept).cloned()),
+                    };
+                    if let Some(to) = line(ALIGN, KEPT_ALIGN)? {
+                        p["align"] = json!({ "to": to });
+                        if let Some(side) = line(SIDE, KEPT_SIDE)? {
+                            p["align"]["side"] = side;
                         }
                     }
                 }
@@ -1280,6 +1346,11 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
     // A direction that is no pick.
     if set_round && let Some(d) = extra.remove(KEPT_AXIS).and_then(|v| v.get("dir").cloned()) {
         extra.insert(RING_DIR.into(), d);
+    }
+    if let FeatureKind::TwistBody { rate: Some(solidcraft_engine::doc::TwistRate { align: Some(align), .. }), .. } = &f.kind {
+        for (axis, label, kept) in [(&align.to, ALIGN, KEPT_ALIGN), (&align.side, SIDE, KEPT_SIDE)] {
+            refill_axis(app, f, axis, inputs.iter_mut().find(|i| i.label == label), &mut extra, kept);
+        }
     }
     let run = match &f.kind {
         FeatureKind::TwistBody { zero, first_limit, second_limit, range, .. } if k.rate.is_some() => {

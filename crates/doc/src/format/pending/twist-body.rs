@@ -19,7 +19,9 @@
 //! `start` or a `range` saves none of the three.
 //!
 //! A twist at a rate saves `rate` beside its `range`: `per`, the length `angle` is turned over, and
-//! `zero_at`, where it turns by nothing in percent of the range (left out at 0, its start). It may
+//! `zero_at`, where it turns by nothing in percent of the range (left out at 0, its start), and
+//! `align` (left out when there is none), the axis references `to`, a line the twist turns the bodies
+//! into line with instead of by `angle`, and `side`, the direction of them it lines up. It may
 //! save `zero`, a picked place that goes before `zero_at`, and `first_limit` and `second_limit`,
 //! which the range is then measured from instead of the bodies' ends. A feature without `rate`
 //! reads as before.

@@ -24,7 +24,7 @@
 //! names its field for a moment ([`brief_tip`]).
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_deform_body::{BendMode, BendView, DIRECTION, DeformBody, Op, Placed, Range, Twist, bend_view, degrees, profile, range};
+use crate::dialogs_deform_body::{BendMode, BendView, DIRECTION, DeformBody, Op, Placed, Range, bend_view, degrees, range};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::viewport::Proj;
 use cad_geom::det::{self, DetMath};
@@ -85,9 +85,11 @@ fn shown(app: &SolveApp, proj: &Proj, d: &Dialog) -> Option<Shown> {
     let mut grips = vec![("deform:start", s + arm), ("deform:end", e - arm)];
     match k.op {
         Op::Twist => {
-            let first = g.twist.is_some_and(|t| t.first());
-            let a = g.twist.map_or(0.0, |t| t.far());
-            grips.push(("deform:angle", if first { s } else { e } + (e1 * det::cos(a) + e2 * det::sin(a)) * (g.reach * TWIST_RING)));
+            if let Some(t) = g.twist.filter(|t| t.aligned.is_none()) {
+                let (at, a) = t.ring;
+                let name = if t.rate.is_some() { "deform:rate" } else { "deform:angle" };
+                grips.push((name, g.origin + g.dir * at + (e1 * det::cos(a) + e2 * det::sin(a)) * twist_ring(&g)));
+            }
             if let Some((_, zero, false)) = g.twist.and_then(|t| t.rate) {
                 grips.push(("deform:zero", g.origin + g.dir * zero));
             }
@@ -104,6 +106,11 @@ fn shown(app: &SolveApp, proj: &Proj, d: &Dialog) -> Option<Shown> {
 /// How long each arm of the crosses is that show where a twist or taper starts and ends: as Bend's.
 fn range_arm(g: &Range) -> f64 {
     LIMIT_ARM * (g.bodies.1 - g.bodies.0).abs().max(2.0 * g.reach)
+}
+
+/// The radius of Twist's ring: round the bodies, and clear of the dots on the axis where they are slim.
+fn twist_ring(g: &Range) -> f64 {
+    (g.reach * TWIST_RING).max(1.5 * range_arm(g))
 }
 
 /// The ways of those crosses' arms, square to the axis: the one with the dots first, which is the first
@@ -486,6 +493,7 @@ fn dot_label(app: &SolveApp, name: &str) -> &'static str {
         "deform:start" => tr!(app, "ui.deform_body.start"),
         "deform:end" => tr!(app, "ui.deform_body.end"),
         "deform:angle" => tr!(app, "ui.deform_body.angle"),
+        "deform:rate" => tr!(app, "ui.deform_body.rate"),
         "deform:zero" => tr!(app, "ui.deform_body.zero_at"),
         "deform:scale" => tr!(app, "ui.deform_body.scale"),
         "deform:radius" => tr!(app, "ui.deform_body.radius"),
@@ -558,12 +566,6 @@ fn stepped(rad: f64) -> f64 {
     if crate::tool_modifiers::manipulator_free() { rad } else { ((rad.to_degrees() / 5.0).round() * 5.0).to_radians() }
 }
 
-/// The share of a twist's whole turn that the end with the angle's dot turns by.
-fn end_share(app: &SolveApp, k: &DeformBody, t: &Twist) -> f64 {
-    let u = if t.first() { 0.0 } else { 1.0 };
-    profile(app, k).and_then(|law| law(u)).map_or(0.0, |v| v[0] - t.there)
-}
-
 fn deg_text(rad: f64) -> String {
     let deg = stepped(rad).to_degrees();
     let text = format!("{deg:.1}");
@@ -624,16 +626,23 @@ fn range_handles(
     if let Some(from) = g.placed.as_ref().filter(|_| k.placing) {
         place_handles(app, ui, painter, proj, k, from, grips, step, len);
     }
-    let turned = g.twist.filter(|t| t.first()).is_some();
-    let end = at(if turned { g.start } else { g.start + g.length });
+    let end = at(g.twist.map_or(g.start + g.length, |t| t.ring.0));
     let span = (g.bodies.1 - g.bodies.0).abs();
     match k.op {
         Op::Twist => {
-            let r = g.reach * TWIST_RING;
-            let a = g.twist.map_or(0.0, |t| t.far());
+            let r = twist_ring(g);
+            let a = g.twist.map_or(0.0, |t| t.ring.1);
+            // Lined up with a line: the turn from the side that is.
+            let side = g.twist.and_then(|t| t.aligned).map(|(ways, _)| ways);
+            let (e1, e2) = side.map_or((e1, e2), |[side, quarter]| (side, quarter));
             painter.add(Shape::line(circle(proj, end, e1, e2, r), Stroke::new(1.0, t.manipulator.gamma_multiply(0.5))));
-            // The start's direction and the arc the end turns through.
-            painter.add(Shape::line(polyline(proj, [end, end + e1 * r].into_iter()), thin));
+            // Where the turn starts, and the arc it goes through; a side lined up, right across.
+            let from = if side.is_some() { end - e1 * r } else { end };
+            painter.add(Shape::line(polyline(proj, [from, end + e1 * r].into_iter()), thin));
+            if side.is_some() {
+                let to = (e1 * det::cos(a) + e2 * det::sin(a)) * r;
+                painter.add(Shape::line(polyline(proj, [end - to, end + to].into_iter()), Stroke::new(2.0, t.accent)));
+            }
             let arc = polyline(
                 proj,
                 (0..=48).map(|i| {
@@ -681,19 +690,9 @@ fn range_handles(
                     k.end = len(settled(g.ends.1 - s, 0.01 * span));
                 }
             }
-            "deform:angle" => {
+            "deform:angle" | "deform:rate" => {
                 if let Some(q) = on_plane(proj, p, end, g.dir) {
-                    let now = g.twist.map_or(0.0, |t| t.far());
-                    let to = angle_near(q, end, e1, e2, now);
-                    match g.twist.and_then(|t| Some((t, t.rate?.0))) {
-                        // The rate that turns this end that far: its share of the whole turn stays.
-                        Some((t, per)) => {
-                            if let Some(share) = Some(end_share(app, k, &t)).filter(|s| s.abs() > 1e-6) {
-                                k.angle = degrees(stepped(to) / share * per / g.length);
-                            }
-                        }
-                        None => k.angle = deg_text(to),
-                    }
+                    k.angle = deg_text(angle_near(q, end, e1, e2, g.twist.map_or(0.0, |t| t.ring.1)));
                 }
             }
             "deform:zero" => {

@@ -43,6 +43,10 @@ pub struct TwistBodyParams {
     /// 0). Moving it turns the finished bodies as they are. Only with `per`, not with `zero`.
     #[serde(default)]
     pub zero_at: Option<NumberExpr>,
+    /// Turns the bodies into line with a line of the model, instead of by `angle` for each `per`:
+    /// the twist follows that line when it moves. Only with `per` and a picked `axis`.
+    #[serde(default)]
+    pub align: Option<TwistAlignParams>,
     /// Where a steady twist turns by nothing: a flat face or a plane square to the axis, a line
     /// in such a plane (an edge, a sketch line or an axis), or a point it goes through (a
     /// vertex, a sketch point, a construction point or `{point: [x, y, z]}`). From there it
@@ -90,6 +94,20 @@ pub struct TwistBodyParams {
     /// Bodies taking part, recorded on the feature.
     #[serde(default)]
     pub participants: Option<StringList>,
+}
+
+/// What a twist lines up. Its rate is the one that makes `side` parallel to `to`, seen along the axis, by
+/// the least turn at one end of the range: the end that line passes the axis at or past, unless the
+/// twist's zero is there, else the end that turns further.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TwistAlignParams {
+    /// The line to align to, in any of the forms `axis` takes. It must not run along the axis.
+    pub to: RevolveAxis,
+    /// The direction of the untwisted bodies to line up with it, in the same forms. Default: the way
+    /// their box is widest across the axis when the feature is made.
+    #[serde(default)]
+    pub side: Option<RevolveAxis>,
 }
 
 /// The part of the bodies a twist or taper runs over, from their own ends along the axis.

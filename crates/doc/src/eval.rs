@@ -10600,7 +10600,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         | FeatureKind::BendBody { axis, .. } => Some(axis),
         _ => None,
     };
-    for axis in picked_axis.into_iter().chain(taper_direction) {
+    let aligned = match &f.kind {
+        FeatureKind::TwistBody { rate: Some(crate::TwistRate { align: Some(align), .. }), .. } => [Some(&align.to), Some(&align.side)],
+        _ => [None, None],
+    };
+    for axis in picked_axis.into_iter().chain(taper_direction).chain(aligned.into_iter().flatten()) {
         match axis {
             AxisRef::SketchLine { sketch: Some(sketch), .. } => {
                 if doc.feature(*sketch).is_some_and(|s| s.component != f.component) {
@@ -34205,7 +34209,7 @@ mod surface;
 pub use surface::{
     BendPlaneAt, BendRingAt, bend_direction, bend_plane, bend_radius, bend_ring, bend_ring_box, bend_run, box_along, lattice_guides, lattice_options,
     longest_side, place_across, placed_axis, plane_turned, refined_symmetric_uses_half_walls, ring_across, surface_edge_names, thinnest_is_second,
-    twist_ends, twist_from_zero,
+    twist_ends, twist_from_zero, twist_whole,
 };
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
