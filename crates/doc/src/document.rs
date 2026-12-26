@@ -1272,8 +1272,8 @@ fn no_tilt() -> Expr {
 
 /// Where a twist's or taper's axis runs instead of straight through the middle of the bodies' box:
 /// through a point given from there, tilted about the two directions square to its own
-/// ([`crate::place_across`]), so it
-/// keeps its place on bodies that change ([`crate::placed_axis`]).
+/// ([`cad_geom::deform_place::place_across`]), so it
+/// keeps its place on bodies that change ([`cad_geom::deform_place::tilted_axis`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct AxisPlacement {
     /// How far the axis lies from the middle along the first direction.
@@ -1311,7 +1311,7 @@ pub struct BendRing {
     #[walk(length = "Neutral plane offset")]
     pub offset: Expr,
     /// Which side of the centre line the axis is on, round it from its first cross direction
-    /// ([`crate::ring_across`]).
+    /// ([`cad_geom::deform_place::ring_across`]).
     #[walk(angle = "Turn")]
     pub turn: Expr,
 }
@@ -1325,7 +1325,7 @@ pub struct BendPlane {
     /// How far it bends.
     pub amount: BendAmount,
     /// Before it is turned the plane faces the second direction across `axis`
-    /// ([`crate::place_across`]), else the first. The bend goes towards the way it faces.
+    /// ([`cad_geom::deform_place::place_across`]), else the first. The bend goes towards the way it faces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub faces_second: bool,
     /// How far the plane's point lies from the bodies' middle along the first direction.

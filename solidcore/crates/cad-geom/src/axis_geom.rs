@@ -108,6 +108,24 @@ pub fn cone_radius_within(
     far.max(0.0) * half_angle.det_tan()
 }
 
+/// The angle (radians) of `point` round `centre` from the direction `from` towards `quarter` (unit,
+/// square to each other), of its turns the one nearest `near`.
+#[must_use]
+pub fn turn_near(point: Vec3, centre: Vec3, (from, quarter): (Vec3, Vec3), near: f64) -> f64 {
+    use std::f64::consts::TAU;
+    let q = point - centre;
+    let raw = crate::det::atan2(q.dot(quarter), q.dot(from));
+    raw + ((near - raw) / TAU).round() * TAU
+}
+
+/// Whether the directions `a` and `b`, square to each other, run much the same way as they are seen
+/// along `look`: their shadows square to it make less than a right angle.
+#[must_use]
+pub fn seen_alike(a: Vec3, b: Vec3, look: Vec3) -> bool {
+    // The shadows' product is `a · b`, which is 0, less the product of the parts along `look`.
+    a.dot(look) * b.dot(look) < 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +287,31 @@ mod tests {
             Some((Vec3::new(5.0, 5.0, -7.0), Vec3::new(5.0, 5.0, 13.0)))
         );
         assert_eq!(segment_past_box(on_axis, Vec3::ZERO, Vec3::ZERO, max), None);
+    }
+
+    /// A quarter on from X towards Y is a quarter, or that and a turn when it is asked near one.
+    #[test]
+    fn a_turn_is_the_one_nearest_the_last() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let turn = |near| {
+            turn_near(
+                Vec3::new(3.0, 7.0, 2.0),
+                Vec3::X * 3.0,
+                (Vec3::X, Vec3::Y),
+                near,
+            )
+        };
+        assert!((turn(0.0) - FRAC_PI_2).abs() < 1e-12);
+        assert!((turn(6.0) - FRAC_PI_2 - TAU).abs() < 1e-12);
+        assert!((turn(-3.0) - FRAC_PI_2 + TAU).abs() < 1e-12);
+    }
+
+    /// Looking down at a slant between X and Y they spread apart; from the other side of X they
+    /// close up, and from straight above they stay square.
+    #[test]
+    fn square_directions_look_alike_or_not() {
+        assert!(!seen_alike(Vec3::X, Vec3::Y, Vec3::new(0.5, 0.5, -0.7)));
+        assert!(seen_alike(Vec3::X, Vec3::Y, Vec3::new(-0.5, 0.5, -0.7)));
+        assert!(!seen_alike(Vec3::X, Vec3::Y, Vec3::Z));
     }
 }

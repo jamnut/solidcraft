@@ -126,7 +126,7 @@ fn bend_by_plane(
     }
     let dir = solidcraft_doc::bend_direction(&s.doc, &s.model.state(), s.active_component, &axis).map_err(|e| bad(cmd, e.to_string()))?;
     let faces_second = match given("facing").map(Value::as_str) {
-        None => solidcraft_doc::thinnest_is_second(size, dir),
+        None => cad_geom::deform_place::thinnest_is_second(size, dir),
         Some(Some("first")) => false,
         Some(Some("second")) => true,
         Some(_) => return Err(bad(cmd, "`plane.facing` must be first or second")),

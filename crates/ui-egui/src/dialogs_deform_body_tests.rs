@@ -193,13 +193,13 @@ fn bend(d: &mut Dialog) -> &mut crate::dialogs_deform_body::DeformBody {
     k
 }
 
-fn frame_of(h: &Harness, d: &Dialog) -> crate::dialogs_deform_body::BendFrame {
+fn frame_of(h: &Harness, d: &Dialog) -> cad_geom::slice_map::BendFrame {
     let Kind::DeformBody(k) = &d.kind else { panic!("deform dialog") };
     crate::dialogs_deform_body::bend_frame(&h.app, k, &d.inputs, &d.extra).expect("a bend")
 }
 
 /// The same bend: the same axis line, neutral plane and side.
-fn same_bend(a: &crate::dialogs_deform_body::BendFrame, b: &crate::dialogs_deform_body::BendFrame) -> bool {
+fn same_bend(a: &cad_geom::slice_map::BendFrame, b: &cad_geom::slice_map::BendFrame) -> bool {
     let near = |v: cad_values::Vec3| v.length() < 1e-5;
     near(a.towards - b.towards) && near(a.axis.cross(b.axis)) && (a.radius - b.radius).abs() < 1e-5 && near((a.origin - b.origin).cross(a.axis))
 }
@@ -378,11 +378,11 @@ fn a_sketch_on_a_face_survives_a_twist_over_part_of_the_body() {
 
 /// Runs the dialog and checks that `map` puts the bar's display mesh where the kernel puts the solid:
 /// the same box, within the share `flats` of the same volume, and every normal facing out.
-fn fast_matches_kernel(h: &mut Harness, d: &Dialog, map: &impl crate::deform_preview::SliceMap, flats: f64) {
+fn fast_matches_kernel(h: &mut Harness, d: &Dialog, map: &impl cad_geom::slice_map::SliceMap, flats: f64) {
     use cad_values::Vec3;
     let mesh = h.app.session.model.state().body("Bar").unwrap().mesh();
     let (mut lo, mut hi, mut volume, mut turned) = (Vec3::new(1e9, 1e9, 1e9), Vec3::new(-1e9, -1e9, -1e9), 0.0, 0);
-    crate::deform_preview::deform_mesh(
+    cad_geom::slice_map::deform_mesh(
         map,
         &mesh,
         |t| {
@@ -877,8 +877,8 @@ fn a_bends_start_and_end_are_dragged() {
 /// near the ones before, also past a quarter turn about the second.
 #[test]
 fn a_ring_turns_the_plane_about_its_own_direction() {
+    use cad_geom::deform_place::plane_turned;
     use cad_geom::det::DetMath as _;
-    use solidcraft_engine::doc::plane_turned;
     use solidcraft_engine::geom::prelude::*;
     let u = cad_values::Vec3::X;
     for from in [[0.0; 3], [0.3, -0.4, 0.5], [0.2, std::f64::consts::FRAC_PI_2, 0.1], [1.0, 1.2, -2.0]] {

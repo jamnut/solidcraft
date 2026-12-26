@@ -511,7 +511,7 @@ fn soft_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut LatticeBody, inpu
     }
     // The longest influence worth having, and the mean distance between points.
     let around = grid(app, k, inputs).map(|g| g.around.1 - g.around.0).unwrap_or(Vec3::new(1.0, 1.0, 1.0));
-    let half = (around.dot(around).sqrt() * 0.5).max(1e-3);
+    let half = (around.length() * 0.5).max(1e-3);
     let step = [around.x, around.y, around.z].iter().zip(k.counts).map(|(l, n)| l / (n - 1) as f64).sum::<f64>() / 3.0;
     let mut measure = k.soft.measure;
     let measures = [tr!(app, "ui.lattice.by_steps"), tr!(app, "ui.lattice.by_distance")];

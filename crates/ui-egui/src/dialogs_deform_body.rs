@@ -25,14 +25,18 @@ use crate::{
     selection::{AXES, AXIS_PICKS, BODIES, CONSTRUCTION_POINTS, CURVES, EDGES, PLANAR_FACES, PLANES, POINTS, SNAP_POINTS, SelInput, VERTICES},
     tool_form::Field,
 };
+use cad_geom::axis_geom::seen_alike;
+use cad_geom::deform_place::{box_along, box_reach, components, place_across, ring_ways, square_across, thinnest_is_second, tilted_axis};
 use cad_geom::det::DetMath;
-use cad_values::Vec3;
+use cad_geom::slice_map::BendFrame;
+use cad_geom::vector::distance_along;
+use cad_values::{Plane, Vec3};
 use serde_json::{Map, Value, json};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Continuity;
 use solidcraft_engine::{
     Sel,
-    doc::{AxisRef, BendAmount, BendNeutral, BendPlaneAt, Feature, FeatureKind, expr::Kind as ValueKind, ring_across},
+    doc::{AxisRef, BendAmount, BendNeutral, BendPlaneAt, Feature, FeatureKind, expr::Kind as ValueKind},
 };
 
 /// The dialog's `extra` keys for a stored reference the view cannot show as a pick (a line, or an
@@ -265,12 +269,6 @@ pub(crate) fn bounds(app: &SolveApp, bodies: &[String]) -> Option<(Vec3, Vec3)> 
     out
 }
 
-fn corners((lo, hi): (Vec3, Vec3)) -> [Vec3; 8] {
-    std::array::from_fn(|i| {
-        Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z })
-    })
-}
-
 fn unit(v: Vec3) -> Option<Vec3> {
     let l = v.length();
     (l > 1e-12 && l.is_finite()).then(|| v * (1.0 / l))
@@ -337,7 +335,7 @@ pub(crate) struct Twist {
 }
 
 /// Where the gizmo moves and tilts an axis from: the bodies' middle, the two directions square to
-/// the axis's own ([`solidcraft_engine::doc::place_across`]) and its own, how far the bodies' box reaches along
+/// the axis's own ([`place_across`]) and its own, how far the bodies' box reaches along
 /// each, and the values now (mm and radians).
 #[derive(Clone, Copy)]
 pub(crate) struct Placed {
@@ -374,7 +372,7 @@ fn is_placed(app: &SolveApp, k: &DeformBody) -> bool {
 
 /// The names of the directions an axis along `u` is placed by, its own last: X, Y or Z, else 1, 2, 3.
 pub(crate) fn place_names(u: Vec3) -> [&'static str; 3] {
-    let (a, b) = solidcraft_engine::doc::place_across(u);
+    let (a, b) = place_across(u);
     let name =
         |v: Vec3, other: &'static str| [("X", v.x), ("Y", v.y), ("Z", v.z)].into_iter().find(|(_, c)| *c > 1.0 - 1e-9).map_or(other, |(n, _)| n);
     [name(a, "1"), name(b, "2"), name(u, "3")]
@@ -384,15 +382,14 @@ pub(crate) fn place_names(u: Vec3) -> [&'static str; 3] {
 fn placed(app: &SolveApp, k: &DeformBody, b: (Vec3, Vec3), u: Vec3) -> Option<Placed> {
     let (offset, tilt) = placement(app, k)?;
     let middle = (b.0 + b.1) * 0.5;
-    let (p1, p2) = solidcraft_engine::doc::place_across(u);
-    let half = [p1, p2, u].map(|p| solidcraft_engine::doc::box_along(b, middle, p).1);
+    let (p1, p2) = place_across(u);
+    let half = [p1, p2, u].map(|p| box_along(b, middle, p).1);
     Some(Placed { middle, across: [p1, p2, u], half, offset, tilt })
 }
 
 /// Starts the placement afresh along a new direction: picked, or found from other bodies. The
 /// tilts go, which were about the old one, and the offsets keep the point where it was.
 fn follow_direction(app: &SolveApp, k: &mut DeformBody, inputs: &[SelInput], extra: &Map<String, Value>) {
-    use solidcraft_engine::doc::place_across;
     let Some(u) = bend_box(app, &picked_bodies(inputs)).and_then(|b| ring_dir(app, inputs, extra, b)) else { return };
     let now = (crate::selection::items(inputs, 1).first().cloned(), u);
     let Some((pick, old)) = k.direction.replace(now.clone()) else { return };
@@ -408,10 +405,11 @@ fn follow_direction(app: &SolveApp, k: &mut DeformBody, inputs: &[SelInput], ext
     let texts = [o1.clone(), o2.clone(), o3.clone()];
     let from = ways(old);
     for (text, way) in k.place.iter_mut().zip(ways(u)) {
-        if let Some((_, same)) = from.iter().zip(&texts).find(|(f, _)| f.dot(way) > 1.0 - 1e-9) {
+        let parts = components(way, from);
+        if let Some((_, same)) = parts.iter().zip(&texts).find(|(f, _)| **f > 1.0 - 1e-9) {
             text.clone_from(same);
         } else if let Some(offset) = was {
-            *text = format!("{} mm", round(from.iter().zip(offset).map(|(f, o)| f.dot(way) * o).sum()));
+            *text = format!("{} mm", round(parts.iter().zip(offset).map(|(f, o)| f * o).sum()));
         }
     }
     for (text, none) in k.place.iter_mut().zip(UNPLACED).skip(3) {
@@ -439,7 +437,7 @@ pub(crate) fn range(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: 
         BendMode::Interactive => {
             let (middle, u) = ((b.0 + b.1) * 0.5, ring_dir(app, inputs, extra, b)?);
             let at = placed(app, k, b, u)?;
-            let (by, dir) = solidcraft_engine::doc::placed_axis(u, at.offset, [at.tilt[0], at.tilt[1]]);
+            let (by, dir) = tilted_axis(u, at.offset, [at.tilt[0], at.tilt[1]]);
             (middle + by, dir, Some(at))
         }
         BendMode::Explicit => {
@@ -447,8 +445,8 @@ pub(crate) fn range(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: 
             (o, d, None)
         }
     };
-    let (lo, hi) = solidcraft_engine::doc::box_along(b, origin, dir);
-    let reach = corners(b).into_iter().fold(0.0_f64, |far, c| far.max((c - origin - dir * (c - origin).dot(dir)).length()));
+    let (lo, hi) = box_along(b, origin, dir);
+    let reach = box_reach(b, origin, dir);
     let inset = |text: &str| if text.trim().is_empty() { Some(0.0) } else { value(app, text, ValueKind::Length) };
     let places = if k.rate.is_some() && k.mode == BendMode::Explicit { stations(app, inputs, extra, (origin, dir))? } else { [None; 3] };
     let ends = solidcraft_engine::doc::twist_ends((lo, hi), [places[1], places[2]]);
@@ -466,7 +464,7 @@ pub(crate) fn range(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: 
     };
     // A tilted axis takes the way a wedge scales with it, as the feature does.
     let across = match across {
-        Some(w) if placed.is_some_and(|p| p.tilt != [0.0; 3]) => Some(unit(w - dir * w.dot(dir))?),
+        Some(w) if placed.is_some_and(|p| p.tilt != [0.0; 3]) => Some(square_across(w, dir)?),
         w => w,
     };
     Some(Range { origin, dir, start, length, reach: reach.max(1e-3 * (hi - lo).abs()).max(1e-3), bodies: (lo, hi), ends, twist, across, placed })
@@ -632,8 +630,7 @@ impl BendView {
     fn dots_for(mut self, app: &SolveApp) -> Self {
         let (sin, cos) = (self.at.curvature * self.turning(self.far_end()).0).det_sin_cos();
         let (line, look) = (self.at.along * cos + self.at.normal * sin, app.cam.basis().2);
-        // The two are square to each other, so on the screen they run the same way where this is below 0.
-        self.swapped = self.at.axis.dot(look) * line.dot(look) < 0.0;
+        self.swapped = seen_alike(self.at.axis, line, look);
         self
     }
 
@@ -675,7 +672,7 @@ impl BendView {
     /// Where the plane's own point lies along it, the one that stays put: off the bend's foot
     /// ([`BendPlaneAt::origin`]) where it is on a straight part.
     pub fn still(&self) -> f64 {
-        self.placed.as_ref().map_or(0.0, |p| (p.origin() - self.at.origin).dot(self.at.along))
+        self.placed.as_ref().map_or(0.0, |p| distance_along(p.origin().into(), self.at.origin.into(), self.at.along.into()))
     }
 
     /// The same bend between other ends, `run` measured as the one now is; the angle stays, or by
@@ -703,9 +700,9 @@ pub(crate) fn bend_view(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], ext
     if k.mode == BendMode::Explicit {
         let f = explicit_frame(app, inputs, extra)?;
         // At the bodies' middle along the axis, wherever the picked line has its origin.
-        let (lo, hi) = solidcraft_engine::doc::box_along(b, f.origin, f.axis);
+        let (lo, hi) = box_along(b, f.origin, f.axis);
         let origin = f.origin + f.axis * (0.5 * (lo + hi));
-        let ends = solidcraft_engine::doc::box_along(b, origin, f.along);
+        let ends = box_along(b, origin, f.along);
         // The axis has to lie over the part that bends: up to it, where the insets leave it out.
         let run = solidcraft_engine::doc::bend_run(ends, bend_insets(app, k)?).ok()?;
         let run = (run.0.min(0.0), run.1.max(0.0));
@@ -716,7 +713,7 @@ pub(crate) fn bend_view(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], ext
     let placed = placed(app, k, b, u)?;
     let at = solidcraft_engine::doc::bend_plane(b, u, faces_second(k, b, u), placed.offset, placed.tilt, bend_amount(app, k)?, bend_insets(app, k)?)
         .ok()?;
-    Some(BendView { at, across: solidcraft_engine::doc::box_along(b, at.origin, at.axis), swapped: false, placed: Some(placed) }.dots_for(app))
+    Some(BendView { at, across: box_along(b, at.origin, at.axis), swapped: false, placed: Some(placed) }.dots_for(app))
 }
 
 /// How far the Interactive bend goes: an angle (radians) or a radius (mm).
@@ -737,21 +734,7 @@ fn bend_insets(app: &SolveApp, k: &DeformBody) -> Option<[f64; 2]> {
 }
 
 fn faces_second(k: &DeformBody, b: (Vec3, Vec3), u: Vec3) -> bool {
-    k.facing.unwrap_or_else(|| solidcraft_engine::doc::thinnest_is_second(b.1 - b.0, u))
-}
-
-/// The bend itself, as the kernel's map takes it: a point of the neutral plane that stays put, the
-/// directions along the part, towards the axis and along the axis (right-handed in that order),
-/// and the neutral radius.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct BendFrame {
-    pub origin: Vec3,
-    pub along: Vec3,
-    pub towards: Vec3,
-    pub axis: Vec3,
-    pub radius: f64,
-    /// Where along the part the bend starts and ends, from `origin`; it runs on straight past them.
-    pub run: (f64, f64),
+    k.facing.unwrap_or_else(|| thinnest_is_second(b.1 - b.0, u))
 }
 
 /// The box round the bodies, as the feature works it out: from the bodies' exact shapes.
@@ -772,7 +755,7 @@ pub(crate) fn bend_frame(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], ex
     let near = 1e-9 * (1.0 + at.ends.1 - at.ends.0);
     let first = if at.run.0 > at.ends.0 + near { at.run.0 } else { f64::NEG_INFINITY };
     let last = if at.run.1 < at.ends.1 - near { at.run.1 } else { f64::INFINITY };
-    Some(BendFrame { origin: at.origin, along: at.along, towards, axis: at.along.cross(towards), radius, run: (first, last) })
+    Some(BendFrame { origin: at.origin, along: at.along, towards, axis: at.axis * at.curvature.signum(), radius, run: (first, last) })
 }
 
 /// An Explicit bend's axis and neutral plane, picked or kept, as the kernel reads them; `None`
@@ -788,22 +771,16 @@ fn explicit_frame(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value
         // A sketch's line: the plane through it along the axis.
         Some(sel) => {
             let (o, l) = crate::dialogs::axis_of(app, sel)?;
-            (o, d.cross(unit(l)?))
+            (o, Plane { origin: o, x: d, y: unit(l)? }.normal())
         }
         None => {
             let v = extra.get(KEPT_NEUTRAL)?;
-            let n = vec3(v.get("normal")).or_else(|| Some(vec3(v.get("x_dir"))?.cross(vec3(v.get("y_dir"))?)))?;
-            (vec3(v.get("origin"))?, n)
+            let origin = vec3(v.get("origin"))?;
+            let n = vec3(v.get("normal")).or_else(|| Some(Plane { origin, x: vec3(v.get("x_dir"))?, y: vec3(v.get("y_dir"))? }.normal()))?;
+            (origin, n)
         }
     };
-    let n = unit(n)?;
-    let far = (o - c).dot(n);
-    if d.dot(n).abs() > 1e-6 || far.abs() < 1e-6 {
-        return None;
-    }
-    let towards = if far < 0.0 { n * -1.0 } else { n };
-    let run = (f64::NEG_INFINITY, f64::INFINITY);
-    Some(BendFrame { origin: o - towards * far.abs(), along: towards.cross(d), towards, axis: d, radius: far.abs(), run })
+    BendFrame::round_axis((o, d), (c, unit(n)?))
 }
 
 /// The Interactive direction: the picked one, else the one carried over, else
@@ -1308,7 +1285,7 @@ fn insets(
     length: &solidcraft_engine::doc::Expr,
 ) -> [String; 2] {
     let (s, l) = (start.map_or_else(|| "0 mm".into(), |e| shown_expr(e, ValueKind::Length)), shown_expr(length, ValueKind::Length));
-    let around = line.zip(bend_box(app, bodies)).map(|((o, d), b)| solidcraft_engine::doc::box_along(b, o, d));
+    let around = line.zip(bend_box(app, bodies)).map(|((o, d), b)| box_along(b, o, d));
     let (Some((lo, hi)), Some(from), Some(run)) = (around, value(app, &s, ValueKind::Length), value(app, &l, ValueKind::Length)) else {
         return ["0 mm".into(), "0 mm".into()];
     };
@@ -1426,10 +1403,9 @@ fn plane_of_ring(app: &SolveApp, f: &Feature, axis: &AxisRef, ring: &solidcraft_
     ) else {
         return;
     };
-    let (e1, e2) = ring_across(u);
-    let (a, b) = solidcraft_engine::doc::place_across(u);
-    let towards = e1 * turn.det_cos() + e2 * turn.det_sin();
-    let mut tilt = cad_geom::det::atan2(towards.dot(b), towards.dot(a));
+    let (a, b) = place_across(u);
+    let [first, other] = components(ring_ways(u, turn).0, [a, b]);
+    let mut tilt = cad_geom::det::atan2(other, first);
     // Towards the second direction or the first as they are where it can be, else turned from the first.
     let second = (tilt.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9;
     if second {
@@ -1444,8 +1420,8 @@ fn plane_of_ring(app: &SolveApp, f: &Feature, axis: &AxisRef, ring: &solidcraft_
         Some(d) if !reads => format!("{} mm", round(d - by)),
         _ => format!("({distance}) - ({offset})"),
     };
-    let along = |way: Vec3| format!("{} mm", round(by * towards.dot(way)));
-    k.place = [along(a), along(b), shown_expr(&ring.position, ValueKind::Length), UNPLACED[3].into(), UNPLACED[4].into(), degrees(tilt)];
+    let along = |part: f64| format!("{} mm", round(by * part));
+    k.place = [along(first), along(other), shown_expr(&ring.position, ValueKind::Length), UNPLACED[3].into(), UNPLACED[4].into(), degrees(tilt)];
 }
 
 /// A stored neutral plane as a pick, or its numbers kept where it is none.
