@@ -142,7 +142,7 @@ fn each_dialog_asks_for_what_its_command_needs() {
     let no_bodies = dialog(&h, "body.taper", vec![vec![], vec![axis("Z")]]);
     assert!(dialogs::apply_commands(&h.app, &no_bodies).is_err());
     let mut no_axis = dialog(&h, "body.twist", vec![vec![body("Bar")]]);
-    no_axis.deform_picks(true, false);
+    no_axis.deform_picks(true, crate::dialogs_deform_body::Op::Twist, true);
     bend(&mut no_axis).mode = crate::dialogs_deform_body::BendMode::Explicit;
     assert!(dialogs::apply_commands(&h.app, &no_axis).is_err());
     let no_bodies = dialog(&h, "body.bend", vec![vec![]]);
@@ -453,6 +453,10 @@ fn the_fast_twist_and_taper_previews_match_the_kernel() {
         let k = bend(&mut d);
         (k.start, k.end, k.angle, k.scale, k.ends, k.formula) = ("6 mm".into(), "9 mm".into(), amount.into(), amount.into(), ends, formula.into());
         k.place = place.map(Into::into);
+        if let Some(rate) = &mut k.rate {
+            // By that angle over the whole bar.
+            (rate.per, rate.per_set) = ("40 mm".into(), true);
+        }
         let Kind::DeformBody(k) = &d.kind else { panic!("deform dialog") };
         let map = crate::deform_preview::axis_map(&h.app, k, &d.inputs, &d.extra).unwrap_or_else(|| panic!("{command} {amount}"));
         // The flats between a twist's slices lie outside the hollow sides: 0.3 % here at 70°,
@@ -536,7 +540,7 @@ fn the_axis_gizmo_goes_at_a_click_elsewhere_and_the_axis_resets() {
     let on_body = json!({"click": {"world": [10, 8, 36]}});
     // Below the bar, clear of the toolbar and the dialog.
     let empty = json!({"click": {"world": [0, 0, -20]}});
-    for away in [&on_body, &empty, &json!({"widget": "Angle"})] {
+    for away in [&on_body, &empty, &json!({"widget": "Twist rate"})] {
         run(&mut h, on_axis.clone());
         assert!(state(&mut h).0, "a click on the axis shows the gizmo");
         run(&mut h, away.clone());
@@ -550,7 +554,7 @@ fn the_axis_gizmo_goes_at_a_click_elsewhere_and_the_axis_resets() {
     assert_eq!(state(&mut h), (false, unplaced.clone()), "without the gizmo too");
     assert_eq!(bend(h.app.dialog.as_mut().unwrap()).end, "0 mm", "a click leaves the value as it was");
     run(&mut h, on_axis.clone());
-    let [x, y] = h.at(&json!({"handle": "deform:angle"})).unwrap();
+    let [x, y] = h.at(&json!({"handle": "deform:rate"})).unwrap();
     run(&mut h, json!({"drag": [[x, y], [x + 20.0, y + 30.0]]}));
     assert!(!state(&mut h).0);
     assert_ne!(bend(h.app.dialog.as_mut().unwrap()).angle, "90 deg", "the drag turns the end");
@@ -618,7 +622,7 @@ fn the_handles_keep_clear_of_each_other_in_the_standard_views() {
     };
     for (command, names) in [
         ("body.bend", vec!["deform:start", "deform:end", "deform:bend", "deform:radius"]),
-        ("body.twist", vec!["deform:start", "deform:end", "deform:angle"]),
+        ("body.twist", vec!["deform:start", "deform:end", "deform:rate", "deform:zero"]),
         ("body.taper", vec!["deform:start", "deform:end", "deform:scale"]),
     ] {
         for wedge in [false, true] {
@@ -680,14 +684,14 @@ fn a_handles_name_shows_for_a_moment() {
         for clipped in &h.shapes {
             crate::test_support::each_shape(&clipped.shape, &mut |shape| {
                 if let egui::Shape::Text(text) = shape {
-                    n += usize::from(text.galley.job.text == "Angle");
+                    n += usize::from(text.galley.job.text == "Twist rate");
                 }
             });
         }
         n
     };
     assert_eq!(shown(&h), 1);
-    h.step(&json!({"move": {"handle": "deform:angle"}})).unwrap();
+    h.step(&json!({"move": {"handle": "deform:rate"}})).unwrap();
     h.frames(6);
     assert_eq!(shown(&h), 2, "the name is up");
     h.frames(240);
@@ -701,7 +705,7 @@ fn cmd_frees_a_dots_drag_and_keeps_the_preview() {
     let mut h = bar();
     h.app.dialog = Some(dialog(&h, "body.twist", vec![vec![body("Bar")]]));
     h.frames(4);
-    let [x, y] = h.at(&json!({"handle": "deform:angle"})).unwrap();
+    let [x, y] = h.at(&json!({"handle": "deform:rate"})).unwrap();
     let at = |d: f32| egui::pos2(x as f32 + d, y as f32 + d);
     let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
     let button = |pos, pressed, modifiers| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
@@ -947,33 +951,198 @@ fn an_edit_in_the_dialog_keeps_rigid_bodies() {
     }
 }
 
-/// A steady twist opens with its rate, and an edit through the dialog keeps the place it turns by
-/// nothing at and its limits; the edit changes the shape.
+/// A steady twist opens as one at a rate, its zero and limit in their boxes: the limit in the box for
+/// the side of the zero it is on. OK leaves the body's shape as it was and the references as saved,
+/// and another place can then be picked.
 #[test]
-fn an_edit_in_the_dialog_keeps_a_steady_twists_zero_and_limits() {
+fn a_steady_twist_opens_at_its_rate_and_keeps_its_shape() {
+    for (limit, z) in [("first_limit", 20), ("second_limit", 20), ("first_limit", -5), ("second_limit", -5)] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner": [-10, -10, -20], "length": 20, "width": 20, "height": 60, "body_name": "Bar"})).unwrap();
+        let mut p = json!({"bodies": ["Bar"], "axis": "Z", "zero": {"plane": "XY"}, "length": "10 mm", "angle": "10 deg"});
+        p[limit] = json!({"point": [0, 0, z]});
+        let id = h.app.run("body.twist", p).unwrap()["feature"].as_u64().unwrap();
+        let shape = |h: &Harness| {
+            let state = h.app.session.model.state();
+            let m = solidcraft_engine::kernel::measure(&state.body("Bar").unwrap().body).unwrap();
+            (m.volume, m.bbox)
+        };
+        let before = shape(&h);
+        let mut d = dialogs::for_feature(&h.app, id, None).expect("reopens");
+        let side = if z > 0 { "End limit (optional)" } else { "Start limit (optional)" };
+        let filled: Vec<_> = d.inputs.iter().filter(|i| !i.items.is_empty()).map(|i| i.label).collect();
+        assert_eq!(filled, ["Bodies", "Axis", "Zero (optional)", side], "{limit} {z}");
+        let k = bend(&mut d);
+        assert_eq!((k.angle.as_str(), k.rate.as_ref().unwrap().per.as_str()), ("10 deg", "10 mm"));
+        let p = params(&h, &d);
+        assert_eq!((&p["range"], &p["zero"]["type"]), (&json!({"start": "0 mm", "end": "0 mm"}), &json!("plane")));
+        dialogs::run_dialog(&mut h.app, &d).expect("the edit runs");
+        let after = shape(&h);
+        assert!((after.0 - before.0).abs() < 1e-3 * before.0, "{limit} {z}: {before:?} {after:?}");
+        assert!((after.1.min - before.1.min).length() < 0.02 && (after.1.max - before.1.max).length() < 0.02, "{limit} {z}: {before:?} {after:?}");
+
+        let mut d = dialogs::for_feature(&h.app, id, None).expect("reopens again");
+        d.inputs[2].items = vec![Sel::Vertex { body: "Bar".into(), point: cad_values::Vec3::new(10.0, 10.0, -20.0) }];
+        assert!(params(&h, &d)["zero"].get("vertex").is_some(), "{}", params(&h, &d));
+        d.inputs[2].items.clear();
+        let p = params(&h, &d);
+        assert!(p.get("zero").is_none() && p["zero_at"] == json!("0"), "{p}");
+    }
+}
+
+/// A new twist turns the bar by its angle for each 10 mm, the power of ten nearest its length, until
+/// another length is typed. Its zero is a share of the range, and reopens as it was given.
+#[test]
+fn a_new_twist_turns_the_body_at_its_rate_and_from_its_zero() {
     let mut h = bar();
-    let p =
-        json!({"bodies": ["Bar"], "axis": "Z", "zero": {"plane": "XY"}, "first_limit": {"point": [0, 0, 20]}, "length": "10 mm", "angle": "10 deg"});
-    let id = h.app.run("body.twist", p).unwrap()["feature"].as_u64().unwrap();
-    let kept = |h: &Harness| match &h.app.session.doc.features.iter().find(|f| f.id == id).unwrap().kind {
-        FeatureKind::TwistBody { zero, first_limit, second_limit, start, range, length, angle, .. } => {
-            assert!(start.is_none() && range.is_none());
-            (json!([zero, first_limit, second_limit]), length.as_str().to_string(), angle.as_str().to_string())
-        }
-        other => panic!("{other:?}"),
+    h.app.dialog = Some(dialog(&h, "body.twist", vec![vec![body("Bar")]]));
+    h.frames(4);
+    assert!(h.widget("Per").is_some() && h.widget("Zero position (%)").is_some());
+    let mut d = h.app.dialog.take().unwrap();
+    assert_eq!(bend(&mut d).rate.as_ref().unwrap().per, "10 mm");
+    let p = params(&h, &d);
+    assert_eq!((&p["angle"], &p["per"], &p["zero_at"]), (&json!("90 deg"), &json!("10 mm"), &json!("0")));
+    let rate = bend(&mut d).rate.as_mut().unwrap();
+    (rate.per, rate.per_set, rate.zero_at) = ("20 mm".into(), true, "50".into());
+    let ends = |h: &Harness, d: &Dialog| {
+        let Kind::DeformBody(k) = &d.kind else { panic!("deform dialog") };
+        let t = crate::dialogs_deform_body::range(&h.app, k, &d.inputs, &d.extra).and_then(|g| g.twist).expect("a twist");
+        [t.at_ends.0.to_degrees().round(), t.at_ends.1.to_degrees().round()]
     };
-    let before = kept(&h);
+    assert_eq!(ends(&h, &d), [-90.0, 90.0]);
+    dialogs::run_dialog(&mut h.app, &d).expect("the twist runs");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let mut d = dialogs::for_feature(&h.app, id, None).expect("reopens");
+    let rate = bend(&mut d).rate.clone().unwrap();
+    assert_eq!((rate.per.as_str(), rate.zero_at.as_str()), ("20 mm", "50"));
+    // Limits picked in Explicit stand in for the bar's ends, and a picked zero hides the share.
+    crate::dialogs_deform_body::switch_mode(&mut d, crate::dialogs_deform_body::BendMode::Explicit);
+    d.inputs[1].items = vec![axis("Z")];
+    let at = |z| Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(0.0, 0.0, z) };
+    d.inputs[2].items = vec![at(20.0)];
+    d.inputs[4].items = vec![at(30.0)];
+    let rate = bend(&mut d).rate.as_mut().unwrap();
+    (rate.per, rate.per_set) = ("10 mm".into(), true);
+    assert_eq!(ends(&h, &d), [-180.0, 90.0]);
+    h.app.dialog = Some(d);
+    h.frames(4);
+    assert!(h.widget("Per").is_some() && h.widget("Zero position (%)").is_none());
+}
+
+/// A twist saved with its end's whole angle keeps that: no rate and no zero.
+#[test]
+fn a_twist_with_a_whole_angle_stays_one() {
+    let mut h = bar();
+    let id = h.app.run("body.twist", json!({"bodies": ["Bar"], "range": {}, "angle": 60})).unwrap()["feature"].as_u64().unwrap();
     h.app.dialog = dialogs::for_feature(&h.app, id, None);
     h.frames(4);
-    assert!(h.widget("Over each").is_some() && h.widget("Start inset").is_none());
+    assert!(h.widget("Angle").is_some() && h.widget("Per").is_none() && h.widget("Zero position (%)").is_none());
     let mut d = h.app.dialog.take().unwrap();
-    let k = bend(&mut d);
-    assert_eq!((k.angle.as_str(), k.steady.as_ref().unwrap().length.as_str()), ("10 deg", "10 mm"));
-    k.angle = "15 deg".into();
-    k.steady.as_mut().unwrap().length = "20 mm".into();
-    dialogs::run_dialog(&mut h.app, &d).expect("the edit runs");
-    let after = kept(&h);
-    assert_eq!(after.0, before.0);
-    assert_eq!((after.1.as_str(), after.2.as_str()), ("20 mm", "15 deg"));
-    assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none()));
+    crate::dialogs_deform_body::switch_mode(&mut d, crate::dialogs_deform_body::BendMode::Explicit);
+    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Bodies", "Axis"]);
+    d.inputs[1].items = vec![axis("Z")];
+    assert!(params(&h, &d).get("per").is_none());
+}
+
+/// The zero is dragged along the axis and holds at the middle; the ring that sets the rate goes with it.
+#[test]
+fn a_twists_zero_is_dragged_and_its_ring_goes_with_it() {
+    let mut h = bar();
+    h.app.dialog = Some(dialog(&h, "body.twist", vec![vec![body("Bar")]]));
+    h.app.cam.set_view(solidcraft_viewport::StandardView::Front);
+    h.app.cam.fit(&solidcraft_engine::render::view_bounds(&solidcraft_engine::product_scene::extract(&h.app.session).unwrap().bounds));
+    h.app.cam.distance *= 2.0;
+    h.frames(4);
+    let to_height = |h: &mut Harness, z: f64| {
+        let from = h.at(&json!({"handle": "deform:zero"})).unwrap();
+        let [_, low] = h.at(&json!({"world": [0, 0, 0]})).unwrap();
+        let [_, high] = h.at(&json!({"world": [0, 0, 40]})).unwrap();
+        h.step(&json!({"drag": [from, [from[0], low + (high - low) * z / 40.0]]})).unwrap();
+        h.frames(3);
+        bend(h.app.dialog.as_mut().unwrap()).rate.clone().unwrap().zero_at
+    };
+    // The three along the axis lie apart: the insets' dots out on their crosses, one to each side.
+    let [zero, start, end] = ["deform:zero", "deform:start", "deform:end"].map(|n| h.at(&json!({"handle": n})).unwrap());
+    assert!((start[0] - zero[0]) * (end[0] - zero[0]) < 0.0, "{start:?} {zero:?} {end:?}");
+    assert_eq!(to_height(&mut h, 20.5), "50");
+    assert_eq!(to_height(&mut h, 80.0), "100");
+    // The ring stands at the zero, here at the bar's top, and shows the rate itself: half a turn round
+    // on the screen from 90 degrees.
+    let [_, dot] = h.at(&json!({"handle": "deform:rate"})).unwrap();
+    let [_, high] = h.at(&json!({"world": [0, 0, 40]})).unwrap();
+    assert!((dot - high).abs() < 3.0, "{dot} {high}");
+    h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+    h.frames(4);
+    let from = h.at(&json!({"handle": "deform:rate"})).unwrap();
+    let mid = h.at(&json!({"handle": "deform:zero"})).unwrap();
+    let turned = [2.0 * mid[0] - from[0], 2.0 * mid[1] - from[1]];
+    h.step(&json!({"drag": [from, turned]})).unwrap();
+    h.frames(3);
+    let k = bend(h.app.dialog.as_mut().unwrap());
+    assert!(["-90 deg", "270 deg"].contains(&k.angle.as_str()), "{}", k.angle);
+    assert_eq!(k.rate.as_ref().unwrap().per, "10 mm", "the bar is 40 mm long");
+}
+
+/// The length a new twist's rate is given for is the power of ten nearest the bodies' length.
+#[test]
+fn a_rate_starts_per_the_nearest_power_of_ten() {
+    let mut doc = solidcraft_engine::doc::Document::new("test");
+    for (long, per) in [(120.0, "100 mm"), (750.0, "1000 mm"), (8.0, "10 mm"), (40.0, "10 mm"), (0.3, "0.1 mm"), (100.0, "100 mm"), (0.0, "1 mm")] {
+        assert_eq!(crate::length_input::nearest_decade(&doc, long), per, "{long}");
+    }
+    doc.units = "in".into();
+    assert_eq!(crate::length_input::nearest_decade(&doc, 120.0), "1 in");
+}
+
+/// Aligned to a line, a twist takes its rate from that: no angle to give and no dot on the ring. The
+/// preview turns as the kernel does, and the picks come back when it is edited.
+#[test]
+fn a_twist_aligns_to_a_picked_line() {
+    use crate::dialogs_deform_body::{BendMode, range, switch_mode};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [-10, -2, 0], "length": 20, "width": 4, "height": 40, "body_name": "Bar"})).unwrap();
+    let slope = 30.0_f64.to_radians();
+    let dir = [cad_geom::det::cos(slope), cad_geom::det::sin(slope), 0.0];
+    let line = |z: f64| json!({"refs": [{"point": [0, 0, z]}, {"point": [dir[0], dir[1], z]}], "with": {"name": format!("Line {z}")}});
+    h.app.run("construct.axis", line(40.0)).unwrap();
+    h.app.run("construct.axis", line(0.0)).unwrap();
+    let mut d = dialog(&h, "body.twist", vec![vec![body("Bar")]]);
+    switch_mode(&mut d, BendMode::Explicit);
+    d.inputs[1].items = vec![axis("Z")];
+    let labels: Vec<_> = d.inputs.iter().map(|i| i.label).collect();
+    assert_eq!(labels[5..], ["Align to (optional)", "Side to align (optional)"]);
+    d.inputs[5].items = vec![axis("Line 40")];
+    let turns = |h: &Harness, d: &Dialog| {
+        let Kind::DeformBody(k) = &d.kind else { panic!("deform dialog") };
+        range(&h.app, k, &d.inputs, &d.extra)
+            .and_then(|g| g.twist)
+            .map(|t| [t.at_ends.0, t.at_ends.1, t.aligned.unwrap().1].map(|a| (a.to_degrees() * 10.0).round() / 10.0))
+    };
+    // 30 degrees over the bar's 40 mm are 7.5 for each 10.
+    assert_eq!(turns(&h, &d), Some([0.0, 30.0, 7.5]));
+    // The bar's thin side, turned the other way; along the axis there is none to line up.
+    d.inputs[6].items = vec![axis("Y")];
+    assert_eq!(turns(&h, &d), Some([0.0, -60.0, -15.0]));
+    d.inputs[6].items = vec![axis("Z")];
+    assert_eq!(turns(&h, &d), None);
+    d.inputs[6].items.clear();
+    // A line close to the zero gives the direction only: the end turns by the same, not the bar there.
+    d.inputs[5].items = vec![axis("Line 0")];
+    assert_eq!(turns(&h, &d), Some([0.0, 30.0, 7.5]));
+    d.inputs[5].items = vec![axis("Line 40")];
+    h.app.dialog = Some(d);
+    h.frames(4);
+    assert!(h.widget("Twist rate").is_none() && h.widget("Per").is_some());
+    assert!(h.at(&json!({"handle": "deform:rate"})).is_err());
+    let d = h.app.dialog.take().unwrap();
+    dialogs::run_dialog(&mut h.app, &d).expect("the twist runs");
+    let top = h.app.session.model.state().body("Bar").unwrap().mesh();
+    let across = top.positions.iter().filter(|p| p.z > 39.999).map(|p| (p.y * dir[0] - p.x * dir[1]).abs()).fold(0.0, f64::max);
+    assert!((across - 2.0).abs() < 1e-3, "the wide side lies along the line: {across}");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let mut d = dialogs::for_feature(&h.app, id, None).expect("reopens");
+    assert_eq!(d.inputs[5].items.len(), 1);
+    assert_eq!(turns(&h, &d), Some([0.0, 30.0, 7.5]));
+    d.inputs[5].items.clear();
+    assert!(params(&h, &d).get("align").is_none());
 }

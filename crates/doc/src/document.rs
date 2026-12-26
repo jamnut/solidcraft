@@ -1227,6 +1227,41 @@ pub struct DeformRange {
     pub placement: Option<AxisPlacement>,
 }
 
+/// The rate of a twist that turns evenly by its `angle` for each `per` along the axis, and where it
+/// turns by nothing ([`crate::twist_from_zero`]). The turn over the whole range is the rate times
+/// its length; the ease and a formula say how it is spread.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct TwistRate {
+    /// The length `angle` is turned over.
+    #[walk(length = "Per")]
+    pub per: Expr,
+    /// Where it turns by nothing, in percent of the range from its start; the feature's `zero`, a
+    /// picked place, goes before it.
+    #[serde(default = "at_start", skip_serializing_if = "is_at_start")]
+    #[walk(unitless = "Zero")]
+    pub zero_at: Expr,
+    /// Turns the bodies into line with a line of the model instead of by `angle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<TwistAlign>,
+}
+
+/// What a twist lines up: the rate is the one whose turn at an end of the range ([`crate::twist_whole`]
+/// says which) makes `side` parallel to the line `to` by the least turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct TwistAlign {
+    pub to: AxisRef,
+    /// The direction of the untwisted bodies that is lined up.
+    pub side: AxisRef,
+}
+
+fn at_start() -> Expr {
+    Expr::from("0")
+}
+
+fn is_at_start(e: &Expr) -> bool {
+    e.trim() == "0"
+}
+
 fn no_offset() -> Expr {
     Expr::from("0 mm")
 }
@@ -4989,6 +5024,11 @@ pub enum FeatureKind {
         /// The range measured from the bodies' own ends instead of by `start` and `length`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         range: Option<DeformRange>,
+        /// With `range`: `angle` is a rate, not the end's turn. `zero` may then say where it turns
+        /// by nothing, and `first_limit` and `second_limit` stand in for the bodies' first and last
+        /// end, which the range's insets are measured from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate: Option<TwistRate>,
         /// Bodies carried along without being deformed ([`RigidBody`]); none in designs saved
         /// before Rigid (`format/pending/rigid-deform-bodies.rs`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -248,16 +248,17 @@ pub(crate) fn axis_map(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extr
         return None;
     }
     let across = g.across.unwrap_or_else(|| solidcraft_engine::doc::ring_across(g.dir).0);
-    let end = amount(app, k)?;
-    Some(AxisMap {
-        origin: g.origin + g.dir * g.start,
-        along: g.dir,
-        across,
-        side: g.dir.cross(across),
-        length: g.length,
-        end: if k.op == Op::Twist { End::Turn(end) } else { End::Scale(end, g.across.is_none()) },
-        profile: Profile::of(profile(app, k)?)?,
-    })
+    let mut profile = Profile::of(profile(app, k)?)?;
+    let end = if k.op == Op::Twist {
+        let twist = g.twist?;
+        for share in &mut profile.0 {
+            share[0] -= twist.there;
+        }
+        End::Turn(twist.whole)
+    } else {
+        End::Scale(amount(app, k)?, g.across.is_none())
+    };
+    Some(AxisMap { origin: g.origin + g.dir * g.start, along: g.dir, across, side: g.dir.cross(across), length: g.length, end, profile })
 }
 
 /// `mesh` deformed: hands every triangle's corners with their normals to `tri`, every visible

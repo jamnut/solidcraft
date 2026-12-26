@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::expr::twist_law::{twist_profile, twist_report};
 use solidcraft_doc::kernel::Continuity;
-use solidcraft_doc::{AxisPlacement, AxisRef, BodyName, DeformRange, Expr, FeatureKind};
+use solidcraft_doc::{AxisPlacement, AxisRef, BodyName, DeformRange, Expr, FeatureKind, TwistAlign, TwistRate};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param};
@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.twist", "Twist Bo
     .contract(&CONTRACT)
     .output(output_schema_for::<FeatureResult>)
     .params(
-        "bodies: [body names]; axis: X|Y|Z, a construction axis, {origin?, dir}, {sketch, curve} (a line of a sketch) or {edge: [x,y,z]} (the twist axis, a line); start?: length or expr (where the twist starts, along the axis from its origin; default 0; not with zero); length: length or expr (how far along the axis it runs; with zero, the length angle is turned over); range?: instead of start and length, {direction?, start?, end?, placement?} measured from the bodies' own ends, which it follows: start and end are how far inside each end it runs (default 0), direction?, instead of axis, is the direction of an axis through the middle of the bodies' box (default its longest side), placement?: {offset_1?, offset_2?, offset_3?, tilt_1?, tilt_2?} moves that axis off the middle and tilts it about the point moved to, by the two directions square to it (Y and Z for X, Z and X for Y, X and Y for Z); offset_3 is along its own direction; not with zero; angle: angle or expr (the end's turn, right-handed about the axis; past the end the body turns rigidly by it; with zero, the turn over each length); zero?: where a steady twist turns by nothing, square to the axis: a flat face {face: [x,y,z]} or a plane {plane: XY|name|{origin, normal}}, a line in such a plane ({edge: [x,y,z]}, {sketch, curve} or {axis: name}), or a point ({vertex|point: [x,y,z]}, {sketch, point} or {construct_point: name}); from there it turns by angle more for each length, the other way on the other side, over the whole body; not with start, a continuity or formula; first_limit?, second_limit?: where a steady twist stops, picked as zero is (one limit stops the side of the zero it is on; two in either order); past a limit the body turns rigidly by the turn there; only with zero; tolerance?: length or expr (default 0.005 mm); start_continuity?, end_continuity?: g0|g1|g2 (how smoothly the twist starts and ends: g0 position, an even twist, the default; g1 tangent; g2 curvature); formula?: an expression in u, 0 at the start to 1 at the end, giving the share of `angle` turned there (`u` is the even twist, `(2*u - 1)^3` a cuff); smooth functions only (sin, cos, tan, exp, ln, log, sqrt, sinh, cosh, tanh, atan, asinh, pow, ^); it sets the continuity aside; rigid?: [body name | {body, anchor?}] (bodies carried along without being deformed: moved and turned as the deformation moves and turns space at the anchor, a frame as solid.align's from_frame takes one, default the body's centre of mass; never also in bodies)",
+        "bodies: [body names]; axis: X|Y|Z, a construction axis, {origin?, dir}, {sketch, curve} (a line of a sketch) or {edge: [x,y,z]} (the twist axis, a line); start?: length or expr (where the twist starts, along the axis from its origin; default 0; not with zero); length: length or expr (how far along the axis it runs; with zero, the length angle is turned over); range?: instead of start and length, {direction?, start?, end?, placement?} measured from the bodies' own ends, which it follows: start and end are how far inside each end it runs (default 0), direction?, instead of axis, is the direction of an axis through the middle of the bodies' box (default its longest side), placement?: {offset_1?, offset_2?, offset_3?, tilt_1?, tilt_2?} moves that axis off the middle and tilts it about the point moved to, by the two directions square to it (Y and Z for X, Z and X for Y, X and Y for Z); offset_3 is along its own direction; angle: angle or expr (the end's turn, right-handed about the axis; past the end the body turns rigidly by it; with per, the turn over each per; with zero alone, over each length); per?: length or expr, with range: the twist turns by angle for each per along the axis, whatever the range's length, spread as the continuity or formula says; zero_at?: with per, where it turns by nothing, in percent of the range from its start (default 0; 50 turns the two ends opposite ways), or pick that place as zero; align?: with per and axis, {to, side?}: instead of by angle, it turns the bodies' side (a direction in any form axis takes; default the way their box is widest across the axis) parallel to the line `to` (the same forms, not along the axis) by the least turn at an end of the range: the one that line passes the axis at or past, else the one that turns further; zero?: where a steady twist turns by nothing, square to the axis: a flat face {face: [x,y,z]} or a plane {plane: XY|name|{origin, normal}}, a line in such a plane ({edge: [x,y,z]}, {sketch, curve} or {axis: name}), or a point ({vertex|point: [x,y,z]}, {sketch, point} or {construct_point: name}); from there it turns by angle more for each length, the other way on the other side; without per it is a steady twist over the whole body, not with start, range, a continuity or formula; first_limit?, second_limit?: places picked as zero is; with per, the first stands in for the bodies' first end and the second for their last, which the range is measured from; without it, where a steady twist stops (one limit stops the side of the zero it is on; two in either order); past a limit the body turns rigidly by the turn there; tolerance?: length or expr (default 0.005 mm); start_continuity?, end_continuity?: g0|g1|g2 (how smoothly the twist starts and ends: g0 position, an even twist, the default; g1 tangent; g2 curvature); formula?: an expression in u, 0 at the start to 1 at the end, giving the share of `angle` turned there (`u` is the even twist, `(2*u - 1)^3` a cuff); smooth functions only (sin, cos, tan, exp, ln, log, sqrt, sinh, cosh, tanh, atan, asinh, pow, ^); it sets the continuity aside; rigid?: [body name | {body, anchor?}] (bodies carried along without being deformed: moved and turned as the deformation moves and turns space at the anchor, a frame as solid.align's from_frame takes one, default the body's centre of mass; never also in bodies)",
     )];
 
 /// Where a twist or taper runs, as its feature keeps it: the axis, the start and length along it,
@@ -37,18 +37,42 @@ pub(super) struct Run {
     pub range: Option<DeformRange>,
 }
 
+/// The line `v`'s `axis` gives, named `key` in a refusal. There is no profile sketch: a line of a sketch
+/// must name its sketch.
+fn line_param(s: &Session, v: &Value, key: &str, cmd: &str) -> Result<AxisRef> {
+    let axis = axis_param(s, 0, v, cmd)?;
+    if matches!(axis, AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. }) {
+        return Err(bad(cmd, format!("`{key}` must be X, Y, Z, a construction axis, {{origin, dir}}, {{sketch, curve}} or {{edge: [x,y,z]}}")));
+    }
+    Ok(axis)
+}
+
+/// Reads a twist's `align` about `axis`. The side is settled here when it is left out, so a later change
+/// of the bodies does not turn it.
+fn align_param(s: &Session, align: &Value, cmd: &str, bodies: &[String], axis: &AxisRef) -> Result<TwistAlign> {
+    let given = |k: &str| align.get(k).filter(|v| !v.is_null());
+    let to = given("to").ok_or_else(|| bad(cmd, "`align.to` is required"))?;
+    let to = line_param(s, &json!({ "axis": to }), "align.to", cmd)?;
+    let side = match given("side") {
+        Some(side) => json!({ "axis": side }),
+        None => {
+            let (st, component) = (s.model.state(), s.active_component);
+            let names: Vec<&str> = bodies.iter().map(String::as_str).collect();
+            let (min, max) = solidcraft_doc::bend_ring_box(&s.doc, &st, component, &names).map_err(|e| bad(cmd, e.to_string()))?;
+            let (dir, size) = (solidcraft_doc::bend_direction(&s.doc, &st, component, axis).map_err(|e| bad(cmd, e.to_string()))?, max - min);
+            let widest = solidcraft_doc::kernel::services::twist::widest_across([dir.x, dir.y, dir.z], [size.x, size.y, size.z]);
+            let dir = widest.ok_or_else(|| bad(cmd, "the bodies have no width across the axis: give `align.side`"))?;
+            json!({ "axis": {"origin": [0, 0, 0], "dir": dir} })
+        }
+    };
+    Ok(TwistAlign { to, side: line_param(s, &side, "align.side", cmd)? })
+}
+
 /// Reads `axis`, `start`, `length` and `range`. A range's direction is settled here when it is left
 /// out, so a later change of the bodies does not turn the axis.
 pub(super) fn run_params(s: &Session, p: &Value, cmd: &str, bodies: &[String]) -> Result<Run> {
     let given = |v: &Value, k: &str| v.get(k).is_some_and(|v| !v.is_null());
-    // No profile sketch: a line of a sketch must name its sketch.
-    let line = |v: &Value, key: &str| -> Result<AxisRef> {
-        let axis = axis_param(s, 0, v, cmd)?;
-        if matches!(axis, AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. }) {
-            return Err(bad(cmd, format!("`{key}` must be X, Y, Z, a construction axis, {{origin, dir}}, {{sketch, curve}} or {{edge: [x,y,z]}}")));
-        }
-        Ok(axis)
-    };
+    let line = |v: &Value, key: &str| line_param(s, v, key, cmd);
     let Some(range) = p.get("range").filter(|r| !r.is_null()) else {
         return Ok(Run {
             axis: line(p, "axis")?,
@@ -112,17 +136,35 @@ fn twist_body(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (zero, first_limit, second_limit) = (pick("zero")?, pick("first_limit")?, pick("second_limit")?);
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    if zero.is_some() {
+    let align = match p.get("align").filter(|v| !v.is_null()) {
+        Some(_) if !given("per") => return Err(bad(cmd, "`align` sets a rate: give `per` too")),
+        Some(_) if range.as_ref().is_some_and(|r| r.centred) => return Err(bad(cmd, "`align` needs a picked `axis`")),
+        Some(align) => Some(align_param(s, align, cmd, &bodies, &axis)?),
+        None => None,
+    };
+    let rate = expr(p, "per").map(|per| TwistRate { per, zero_at: expr(p, "zero_at").unwrap_or_else(|| Expr::from("0")), align });
+    if rate.is_some() {
+        if range.is_none() {
+            return Err(bad(cmd, "`per` goes with `range`, not with `start` and `length`"));
+        }
+        if zero.is_some() && given("zero_at") {
+            return Err(bad(cmd, "give either `zero` or `zero_at`"));
+        }
+    } else if given("zero_at") {
+        return Err(bad(cmd, "`zero_at` goes with `per`: a twist without it turns by nothing at its start"));
+    } else if zero.is_some() {
         if let Some(key) = ["start", "range", "start_continuity", "end_continuity", "formula"].into_iter().find(|k| given(k)) {
             return Err(bad(
                 cmd,
-                format!("`{key}` does not go with `zero`: a steady twist turns evenly about its zero, over the whole body or between its limits"),
+                format!(
+                    "`{key}` does not go with `zero`: a steady twist turns evenly about its zero, over the whole body or between its limits; give `per` for a rate with a `range`"
+                ),
             ));
         }
     } else if first_limit.is_some() || second_limit.is_some() {
-        return Err(bad(cmd, "limits stop a steady twist only: give `zero` too"));
+        return Err(bad(cmd, "limits stop a twist at a rate only: give `per` with a `range`, or `zero`"));
     }
-    let start = zero.is_none().then_some(start);
+    let start = (rate.is_some() || zero.is_none()).then_some(start);
     let angle = expr(p, "angle").ok_or_else(|| bad(cmd, "`angle` is required"))?;
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::from("0.005 mm"));
     let end = |key: &str| -> Result<Continuity> {
@@ -148,9 +190,9 @@ fn twist_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`formula` must be an expression in u")),
     };
     let (vals, _) = s.doc.param_values();
-    // A steady twist's ends lie past the body or at its limits: no ends to report on.
-    let note = zero
-        .is_none()
+    // A steady twist's ends lie past the body or at its limits, and a rate's turn is not its
+    // angle: no ends to report on.
+    let note = (zero.is_none() && rate.is_none())
         .then(|| twist_profile(&vals, &continuity, formula.as_deref()))
         .and_then(|law| law.ok())
         .zip(solidcraft_doc::expr::eval_with(&angle, &|n| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(n.into()))).ok())
@@ -160,7 +202,22 @@ fn twist_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = add_feature(
         s,
         p,
-        FeatureKind::TwistBody { bodies, axis, start, length, angle, tolerance, continuity, formula, range, zero, first_limit, second_limit, rigid },
+        FeatureKind::TwistBody {
+            bodies,
+            axis,
+            start,
+            length,
+            angle,
+            tolerance,
+            continuity,
+            formula,
+            range,
+            zero,
+            first_limit,
+            second_limit,
+            rate,
+            rigid,
+        },
     )?;
     if let (Some(note), Some(o)) = (note, out.as_object_mut())
         && o.get("note").is_none_or(Value::is_null)
@@ -523,6 +580,165 @@ mod tests {
         // (2u - 1)^2 turns both ends forward: still a valid body of the same volume
         let (v, ..) = measure(&s, "Bar");
         assert!((v - 480.0).abs() < 480.0 * 1e-5, "volume {v}");
+    }
+
+    /// The corners of a bar round the Z axis on the plane at height `z`: their angle about Z in
+    /// degrees, within a quarter turn, all the same.
+    #[allow(clippy::disallowed_methods, reason = "the corners' expected places, by hand")]
+    fn corner_turn(s: &mut Session, z: f64) -> f64 {
+        let edges = run(s, "model.edges", json!({"body": "Bar"}));
+        let ends = edges["edges"].as_array().unwrap().iter().flat_map(|e| [e["start"].clone(), e["end"].clone()]);
+        let at: Vec<f64> = ends
+            .map(|p| [0, 1, 2].map(|i| p[i].as_f64().unwrap()))
+            .filter(|p| (p[2] - z).abs() < 1e-6 && p[0].hypot(p[1]) > 2.5)
+            .map(|p| (p[1].atan2(p[0]).to_degrees() + 0.01).rem_euclid(90.0) - 0.01)
+            .collect();
+        assert!(at.len() >= 4 && at.iter().all(|a| (a - at[0]).abs() < 1e-3), "{z}: {at:?}");
+        at[0]
+    }
+
+    /// A twist at a rate: 4 deg for each mm of a bar from z 0 to 30, whose corners stand at 45 deg.
+    /// The turn is nothing where `zero_at` or a picked `zero` says, also with an ease, a formula and
+    /// insets, and goes on at the same rate where the bar grows. Limits stand in for its ends.
+    #[test]
+    fn body_twist_at_a_rate_turns_from_its_zero() {
+        let bar = || {
+            let mut s = Session::new(solidcraft_doc::Document::new("test"));
+            run(&mut s, "parameters.add", json!({"name": "H", "expression": "30 mm"}));
+            run(&mut s, "construct.plane", json!({"refs": [{"plane": "XY"}], "with": {"offset": "10 mm", "name": "Low"}}));
+            run(&mut s, "solid.box", json!({"corner": [-2, -2, 0], "length": 4, "width": 4, "height": "H", "body_name": "Bar"}));
+            s
+        };
+        let near = |a: f64, b: f64| ((a - b + 45.0).rem_euclid(90.0) - 45.0).abs() < 1e-2;
+        // What is asked for besides the rate, and how far the bar's two ends then turn.
+        for (more, low, high) in [
+            (json!({}), 0.0, 120.0),
+            (json!({"zero_at": 50}), -60.0, 60.0),
+            (json!({"zero_at": 100}), -120.0, 0.0),
+            (json!({"zero": {"plane": "Low"}}), -40.0, 80.0),
+            (json!({"zero_at": 50, "start_continuity": "g2", "end_continuity": "g2"}), -60.0, 60.0),
+            (json!({"zero_at": 50, "formula": "u^2"}), -30.0, 90.0),
+            (json!({"zero_at": 50, "range": {"start": 5, "end": 10}}), -30.0, 30.0),
+            // Before the range the count goes on at the rate: 10 mm from the plane to its start.
+            (json!({"zero": {"plane": "XY"}, "range": {"start": 10}}), 40.0, 120.0),
+            (json!({"first_limit": {"plane": "Low"}}), 0.0, 80.0),
+            (json!({"first_limit": {"plane": "Low"}, "range": {"start": 5, "end": 5}}), 0.0, 40.0),
+            // Two of them the wrong way round.
+            (json!({"first_limit": {"point": [0, 0, 25]}, "second_limit": {"plane": "Low"}}), 0.0, 60.0),
+        ] {
+            let mut s = bar();
+            let mut p = json!({"bodies": ["Bar"], "range": {}, "angle": 40, "per": 10});
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            run(&mut s, "body.twist", p);
+            let (a, b) = (corner_turn(&mut s, 0.0), corner_turn(&mut s, 30.0));
+            assert!(near(a, 45.0 + low) && near(b, 45.0 + high), "{more}: {a} {b}");
+            assert!((measure(&s, "Bar").0 - 480.0).abs() < 480.0 * 1e-4, "{more}");
+        }
+        // It follows the bar, and saves and reads back as it is.
+        let mut s = bar();
+        run(&mut s, "body.twist", json!({"bodies": ["Bar"], "range": {}, "angle": 40, "per": 10, "zero_at": 50}));
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "35 mm"}));
+        assert!(near(corner_turn(&mut s, 0.0), 45.0 - 70.0) && near(corner_turn(&mut s, 35.0), 45.0 + 70.0));
+        let kind = &s.doc.features.last().unwrap().kind;
+        let saved = serde_json::to_value(kind).unwrap();
+        assert_eq!(serde_json::to_value(serde_json::from_value::<solidcraft_doc::FeatureKind>(saved.clone()).unwrap()).unwrap(), saved);
+
+        let mut s = bar();
+        for refused in [
+            json!({"axis": "Z", "length": 10, "per": 10}),
+            json!({"range": {}, "zero_at": 50}),
+            json!({"range": {}, "per": 0}),
+            json!({"range": {}, "per": 10, "zero_at": 50, "zero": {"plane": "XY"}}),
+            json!({"range": {}, "per": 10, "zero": {"plane": "XZ"}}),
+            json!({"range": {}, "first_limit": {"plane": "Low"}}),
+        ] {
+            let mut p = json!({"bodies": ["Bar"], "angle": 40});
+            p.as_object_mut().unwrap().extend(refused.as_object().unwrap().clone());
+            assert!(s.execute("body.twist", &p).is_err(), "accepted {refused}");
+        }
+    }
+
+    /// A twist aligned to a line turns the wide side of a 10 x 4 strip along Z parallel to it at an end,
+    /// whatever the zero, the ease and the length its angle is given for, and follows it.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "the corners' expected places, by hand")]
+    fn body_twist_aligns_to_a_line() {
+        let strip = || {
+            let mut s = Session::new(solidcraft_doc::Document::new("test"));
+            run(&mut s, "parameters.add", json!({"name": "A", "expression": "30 deg"}));
+            run(&mut s, "solid.box", json!({"corner": [-5, -2, 0], "length": 10, "width": 4, "height": 30, "body_name": "Bar"}));
+            s
+        };
+        // A corner of the strip stands at this angle from its wide side; the turn is told by the four of
+        // them, half a turn apart in pairs.
+        let turned = |s: &mut Session, z: f64, by: f64| {
+            let edges = run(s, "model.edges", json!({"body": "Bar"}));
+            let ends = edges["edges"].as_array().unwrap().iter().flat_map(|e| [e["start"].clone(), e["end"].clone()]);
+            let at: Vec<f64> = ends
+                .map(|p| [0, 1, 2].map(|i| p[i].as_f64().unwrap()))
+                .filter(|p| (p[2] - z).abs() < 1e-6 && p[0].hypot(p[1]) > 5.0)
+                .map(|p| p[1].atan2(p[0]).to_degrees())
+                .collect();
+            let corner = 2.0_f64.atan2(5.0).to_degrees();
+            let off = |a: f64, b: f64| ((a - b + 90.0).rem_euclid(180.0) - 90.0).abs();
+            assert!(at.len() >= 4 && at.iter().all(|a| off(*a, by + corner).min(off(*a, by - corner)) < 1e-2), "{z} {by}: {at:?}");
+        };
+        let dir = |deg: f64| [deg.to_radians().cos(), deg.to_radians().sin(), 0.0];
+        for (more, z, line, low, high) in [
+            (json!({}), 30, 30.0, 0.0, 30.0),
+            (json!({}), 30, 120.0, 0.0, -60.0),
+            // Past the end the strip has the end's turn.
+            (json!({}), 50, 30.0, 0.0, 30.0),
+            (json!({"zero_at": 50}), 30, 30.0, -30.0, 30.0),
+            (json!({"zero_at": 100}), 0, 30.0, 30.0, 0.0),
+            // Between the ends, or at the zero, the end that turns further lines up.
+            (json!({}), 15, 30.0, 0.0, 30.0),
+            (json!({}), 0, 30.0, 0.0, 30.0),
+            (json!({"zero_at": 75}), 20, 60.0, 60.0, -20.0),
+            (json!({"formula": "u^2"}), 15, 10.0, 0.0, 10.0),
+            (json!({"start_continuity": "g2", "end_continuity": "g2"}), 30, 45.0, 0.0, 45.0),
+        ] {
+            let mut s = strip();
+            let to = json!({"origin": [20, 0, z], "dir": dir(line)});
+            let mut p = json!({"bodies": ["Bar"], "axis": "Z", "range": {}, "angle": 90, "per": 100, "align": {"to": to}});
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            run(&mut s, "body.twist", p.clone());
+            turned(&mut s, 0.0, low);
+            turned(&mut s, 30.0, high);
+            // Its other side instead: a quarter turn from the wide one.
+            let mut s = strip();
+            p["align"]["side"] = json!("Y");
+            run(&mut s, "body.twist", p);
+            let least = |a: f64| 90.0 - (90.0 - a).rem_euclid(180.0);
+            turned(&mut s, 30.0, high * least(line - 90.0) / least(line));
+        }
+
+        // The edge of another body, which is then turned.
+        let mut s = strip();
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 30], "length": 30, "width": 5, "height": 5, "body_name": "Next"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Next"], "origin": [20, 0, 30], "axis": [0, 0, 1], "angle": "A"}));
+        let edge = [20.0 + 15.0 * 30.0_f64.to_radians().cos(), 15.0 * 30.0_f64.to_radians().sin(), 30.0];
+        run(&mut s, "body.twist", json!({"bodies": ["Bar"], "axis": "Z", "range": {}, "angle": 90, "per": 100, "align": {"to": {"edge": edge}}}));
+        turned(&mut s, 30.0, 30.0);
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": "50 deg"}));
+        turned(&mut s, 30.0, 50.0);
+        let kind = &s.doc.features.last().unwrap().kind;
+        let saved = serde_json::to_value(kind).unwrap();
+        assert_eq!(serde_json::to_value(serde_json::from_value::<solidcraft_doc::FeatureKind>(saved.clone()).unwrap()).unwrap(), saved);
+
+        let x = json!({"origin": [0, 0, 30], "dir": [1, 0, 0]});
+        for refused in [
+            json!({"axis": "Z", "range": {}, "align": {"to": x}}),
+            json!({"range": {}, "per": 10, "align": {"to": x}}),
+            json!({"axis": "Z", "range": {}, "per": 10, "align": {}}),
+            json!({"axis": "Z", "range": {}, "per": 10, "align": {"to": "Z"}}),
+            // Neither end turns.
+            json!({"axis": "Z", "range": {}, "per": 10, "formula": "0*u", "align": {"to": "Y"}}),
+        ] {
+            let mut p = json!({"bodies": ["Bar"], "angle": 40});
+            p.as_object_mut().unwrap().extend(refused.as_object().unwrap().clone());
+            assert!(strip().execute("body.twist", &p).is_err(), "accepted {refused}");
+        }
     }
 
     /// A steady twist about a construction plane: a 4 x 4 bar along Z from 0 to 30, turned an

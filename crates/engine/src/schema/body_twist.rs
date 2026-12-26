@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::types::{AngleExpr, GeoRefParam, LengthExpr, RevolveAxis, StringList};
+use super::types::{AngleExpr, GeoRefParam, LengthExpr, NumberExpr, RevolveAxis, StringList};
 
 /// Twist bodies about an axis, the turn growing over a length: evenly, eased at either end, or
 /// as a formula in `u` says; or steadily about a picked zero (`zero`), over the whole body.
@@ -29,25 +29,40 @@ pub struct TwistBodyParams {
     #[serde(default)]
     pub length: Option<LengthExpr>,
     /// The range measured from the bodies' own ends, instead of `start` and `length`: the twist
-    /// then follows the bodies when they change. Not with `zero`.
+    /// then follows the bodies when they change. With `zero`, only at a rate (`per`).
     #[serde(default)]
     pub range: Option<DeformRangeParams>,
     /// The angle the end turns by, right-handed about the axis; past the end the body turns
-    /// rigidly by it. With `zero`, the turn over each `length`.
+    /// rigidly by it. With `per`, the turn over each `per`; with `zero` alone, over each `length`.
     pub angle: AngleExpr,
+    /// Makes `angle` a rate, with `range`: the twist turns by it for each `per` along the axis,
+    /// so a longer body turns further. The continuity or formula says how that turn is spread.
+    #[serde(default)]
+    pub per: Option<LengthExpr>,
+    /// Where a twist at a rate turns by nothing, in percent of its range from the start (default
+    /// 0). Moving it turns the finished bodies as they are. Only with `per`, not with `zero`.
+    #[serde(default)]
+    pub zero_at: Option<NumberExpr>,
+    /// Turns the bodies into line with a line of the model, instead of by `angle` for each `per`:
+    /// the twist follows that line when it moves. Only with `per` and a picked `axis`.
+    #[serde(default)]
+    pub align: Option<TwistAlignParams>,
     /// Where a steady twist turns by nothing: a flat face or a plane square to the axis, a line
     /// in such a plane (an edge, a sketch line or an axis), or a point it goes through (a
     /// vertex, a sketch point, a construction point or `{point: [x, y, z]}`). From there it
     /// turns by `angle` more for each `length` along the axis, the other way on the other side,
-    /// over the whole body unless limits stop it. Not with `start`, a continuity or `formula`.
+    /// over the whole body unless limits stop it. Without `per`, not with `start`, `range`, a
+    /// continuity or `formula`.
     #[serde(default)]
     pub zero: Option<GeoRefParam>,
     /// Where a steady twist stops, picked as `zero` is; past it the body turns rigidly by the
     /// turn there. One limit stops the side of the zero it is on; two may be in either order.
-    /// Only with `zero`.
+    /// Only with `zero` or `per`. With `per` it stands in for the bodies' first end along the axis,
+    /// which the range's `start` is measured from.
     #[serde(default)]
     pub first_limit: Option<GeoRefParam>,
-    /// The other place a steady twist stops, as `first_limit`.
+    /// The other place a steady twist stops, as `first_limit`; with `per`, instead of the bodies'
+    /// last end.
     #[serde(default)]
     pub second_limit: Option<GeoRefParam>,
     /// Refitting tolerance (length, default `0.005 mm`).
@@ -79,6 +94,20 @@ pub struct TwistBodyParams {
     /// Bodies taking part, recorded on the feature.
     #[serde(default)]
     pub participants: Option<StringList>,
+}
+
+/// What a twist lines up. Its rate is the one that makes `side` parallel to `to`, seen along the axis, by
+/// the least turn at one end of the range: the end that line passes the axis at or past, unless the
+/// twist's zero is there, else the end that turns further.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TwistAlignParams {
+    /// The line to align to, in any of the forms `axis` takes. It must not run along the axis.
+    pub to: RevolveAxis,
+    /// The direction of the untwisted bodies to line up with it, in the same forms. Default: the way
+    /// their box is widest across the axis when the feature is made.
+    #[serde(default)]
+    pub side: Option<RevolveAxis>,
 }
 
 /// The part of the bodies a twist or taper runs over, from their own ends along the axis.

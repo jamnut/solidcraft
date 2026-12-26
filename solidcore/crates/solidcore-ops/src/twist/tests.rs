@@ -42,6 +42,54 @@ fn has_vertex(r: &Record, p: [f64; 3]) -> bool {
     })
 }
 
+/// A side along X lines up with a line by its least turn about Z, either way along the line, at the
+/// height where the line passes the axis; one that runs along the axis cannot.
+#[test]
+fn a_side_lines_up_by_the_least_turn() {
+    let up = [0.0, 0.0, 1.0];
+    let to = |deg: f64, rise: f64| {
+        let a = deg.to_radians();
+        // From a point 3 along the line past where it passes the axis, 7 up.
+        let d = [a.cos(), a.sin(), rise];
+        let from = [
+            2.0 * -a.sin() + 3.0 * d[0],
+            2.0 * a.cos() + 3.0 * d[1],
+            7.0 + 3.0 * rise,
+        ];
+        twist_align([0.0; 3], up, [5.0, 0.0, 1.0], (from, d)).unwrap()
+    };
+    for (line, turn) in [
+        (0.0, 0.0),
+        (30.0, 30.0),
+        (100.0, -80.0),
+        (180.0, 0.0),
+        (210.0, 30.0),
+        (90.0, 90.0),
+        (-90.0, 90.0),
+    ] {
+        for rise in [0.0, 0.5] {
+            let got = to(line, rise);
+            assert!(
+                (got.turn.to_degrees() - turn).abs() < 1e-6,
+                "{line}: {got:?}"
+            );
+            assert!(
+                (got.at - 7.0).abs() < 1e-9 && got.side == [1.0, 0.0, 0.0],
+                "{got:?}"
+            );
+        }
+    }
+    assert_eq!(to(30.0, 0.0).quarter, [0.0, 1.0, 0.0]);
+    assert!(twist_align([0.0; 3], up, [1.0, 0.0, 0.0], ([1.0, 0.0, 0.0], up)).is_err());
+    assert!(twist_align([0.0; 3], up, up, ([0.0; 3], [1.0, 0.0, 0.0])).is_err());
+    assert_eq!(
+        widest_across([1.0, 0.0, 0.0], [120.0, 20.0, 4.0]),
+        Some([0.0, 1.0, 0.0])
+    );
+    assert_eq!(widest_across(up, [4.0, 4.0, 90.0]), Some([1.0, 0.0, 0.0]));
+    assert_eq!(widest_across(up, [0.0, 0.0, 90.0]), None);
+}
+
 /// A 4 x 4 bar along z from -5 to 15, twisted a quarter turn between z = 0 and 10: its sides
 /// split at both planes, its volume kept, its bottom where it was, its top turned a quarter
 /// (onto itself, as a square), and halfway up its corners turned an eighth, out to 2√2.
