@@ -1,0 +1,26 @@
+[package]
+name = "solidcore-lattice"
+description = "The lattice (cage) map and guide curves as maps of space for deforming solids"
+edition.workspace = true
+license.workspace = true
+version = "0.1.0"
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "lattice_deform"
+
+[dependencies]
+solidcore = { path = "../solidcore" }
+cad-geom = { path = "../cad-geom" }
+
+[dev-dependencies]
+solidcore-ops = { path = "../solidcore-ops" }
+solidcore-tess = { path = "../solidcore-tess" }
+solidcore-step = { path = "../solidcore-step" }
+solidcore-record = { path = "../solidcore-record" }
+solidcore-convert = { path = "../solidcore-convert" }
+serde_json = "1"
+
+[lints]
+workspace = true

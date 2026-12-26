@@ -130,6 +130,16 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::dialogs::fillet_least_setback(self.ui.ctx(), session, items, corners, radius)
     }
 
+    fn next_top(&self) -> Option<f32> {
+        Some(self.ui.cursor().top())
+    }
+
+    fn clicked_off(&self, top: Option<f32>) -> bool {
+        let Some(p) = self.ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None }) else { return false };
+        let fields = top.is_some_and(|top| (top..=self.ui.cursor().top()).contains(&p.y));
+        !fields && self.ui.max_rect().x_range().contains(p.x) && self.ui.ctx().layer_id_at(p) == Some(self.ui.layer_id())
+    }
+
     fn separator(&mut self) {
         self.ui.separator();
     }

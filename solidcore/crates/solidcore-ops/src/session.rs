@@ -1299,6 +1299,7 @@ plain!(
     f64,
     usize,
     [usize; 3],
+    [[f64; 4]; 4],
     Vec<u8>,
     Vec<usize>,
     Vec<solidcore::query::brep::FaceHit>,

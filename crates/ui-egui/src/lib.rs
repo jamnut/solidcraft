@@ -70,6 +70,8 @@ mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
 pub mod deferred;
+pub(crate) mod deform_handles;
+mod deform_preview;
 pub mod delete;
 pub mod design_properties;
 pub mod design_report;
@@ -86,6 +88,8 @@ pub mod dialogs_cell_grid;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
 pub mod dialogs_coupling;
+/// Twist, Taper and Bend Body dialogs.
+pub mod dialogs_deform_body;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_end_plate;
@@ -99,6 +103,7 @@ mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
+pub mod dialogs_lattice;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
@@ -152,6 +157,12 @@ mod font_literals_tests;
 pub(crate) mod font_preview;
 pub mod fonts;
 pub mod forms_prototype;
+pub(crate) mod lattice_clip;
+pub(crate) mod lattice_curves;
+pub(crate) mod lattice_handles;
+pub(crate) mod lattice_pose;
+mod lattice_preview;
+pub(crate) mod lattice_soft;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod gizmo;
@@ -324,6 +335,10 @@ mod blend_arrow_tests;
 mod blend_dialog_tests;
 #[cfg(test)]
 mod boundary_dialog_tests;
+#[cfg(test)]
+mod dialogs_deform_body_tests;
+#[cfg(test)]
+mod dialogs_lattice_tests;
 pub(crate) mod display_lod;
 mod drawing_balloon_tool_panel;
 mod drawing_center_line_tool_panel;
@@ -5331,7 +5346,23 @@ impl SolveApp {
             }
         }
         if let Some(d) = &self.dialog {
-            v.extend(d.highlighted(&self.session));
+            let mut lit = d.highlighted(&self.session);
+            // A Twist, Taper or Bend Body preview stands in for the picked bodies;
+            // their blue would show through it wherever the old shape lies in front of the new one
+            // (a gentle bend). Before there is a preview the pick is lit as usual.
+            if matches!(d.kind, dialogs::Kind::DeformBody(_)) && self.preview.active {
+                lit.retain(|sel| !matches!(sel, solidcraft_engine::Sel::Body { name } if self.preview.replaced.contains(name)));
+            }
+            // Nor is it lit once the clicks pick the points of its lattice or its guide curves, blue
+            // on blue. Curves that are bent are drawn so, without a bright copy where they were.
+            if let dialogs::Kind::LatticeBody(k) = &d.kind {
+                lit.retain(|sel| match sel {
+                    solidcraft_engine::Sel::Body { .. } => k.click == 1,
+                    solidcraft_engine::Sel::SketchCurve { .. } => !k.shapes(),
+                    _ => true,
+                });
+            }
+            v.extend(lit);
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
@@ -7165,6 +7196,7 @@ impl SolveApp {
         // Refresh persistent chrome before the host's early confirmation pair.
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());
         viewport::refresh_layout(self, ui.ctx());
+        lattice_clip::show(self, ui.ctx());
         // Before the dialog: a click on the view's OK or Cancel is for this frame's dialog.
         let tool_here = self.view_windows.child_tool_owner(self.docs.current_tab()).is_none();
         if tool_here {

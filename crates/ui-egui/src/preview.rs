@@ -506,6 +506,9 @@ pub struct PreviewState {
     row_boxes: Vec<(String, Aabb3)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
+    /// The inputs whose fast preview ([`crate::deform_preview`]) is up, until the kernel's result
+    /// for them takes its place; it stays where the kernel refuses them.
+    fast_key: Option<u64>,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
     pub rolled_back: bool,
     /// The scene a [`Layer`] moves, for the GPU, and its key (changes whenever the scene does).
@@ -724,6 +727,7 @@ impl PreviewState {
         self.shown_frame_picks = None;
         self.straight.clear();
         self.moving.clear();
+        self.fast_key = None;
         self.detach();
         self.running_tool = false;
         self.running_stream_key = None;
@@ -863,7 +867,34 @@ impl PreviewState {
             || (self.active && self.frame_picks.is_some() && self.frame_picks == self.shown_frame_picks)
     }
 
+    /// Shows the fast preview of the inputs `key` while the kernel's result is still to come: the
+    /// scene changes, and [`PreviewState::answer`] stays open. A job for other inputs is left.
+    fn show_fast(&mut self, key: u64, built: Built) {
+        if self.running.is_some() {
+            self.detach();
+        }
+        self.show(key, Ok(built));
+        self.shown_key = None;
+        self.fast_key = Some(key);
+    }
+
+    /// Whether the inputs `key` have stood still for `ms` at `now`.
+    fn stood(&self, key: u64, now: f64, ms: f64) -> bool {
+        self.inputs_since.is_some_and(|(k, since)| k == key && now - since >= ms)
+    }
+
     fn show(&mut self, key: u64, job: Job) {
+        // The kernel refuses inputs whose fast preview is up: it stays, with the reason.
+        if self.fast_key == Some(key)
+            && let Err(e) = job
+        {
+            self.shown_key = Some(key);
+            self.dropped_refusal = None;
+            self.ms = crate::now_ms() - self.started;
+            self.evaluated = None;
+            self.error = Some(e);
+            return;
+        }
         self.shown_key = Some(key);
         self.dropped_refusal = None;
         self.ms = crate::now_ms() - self.started;
@@ -1259,8 +1290,18 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
         colors.glass_new = true;
     }
     // Scale shows only its result, in the body's own colour: every face of a scaled body is new.
-    // Align too: the part itself is shown where it lands, with nothing left where it was.
-    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Scale { .. } | crate::dialogs::Kind::Align { .. })) {
+    // Align too: the part itself is shown where it lands, with nothing left where it was. And
+    // Twist, Taper and Bend Body: every face is reshaped, a fit's hair of lost
+    // volume is not cut material, and a ghost of the old shape shows through a gentle bend.
+    if app.dialog.as_ref().is_some_and(|d| {
+        matches!(
+            d.kind,
+            crate::dialogs::Kind::Scale { .. }
+                | crate::dialogs::Kind::Align { .. }
+                | crate::dialogs::Kind::DeformBody(_)
+                | crate::dialogs::Kind::LatticeBody(_)
+        )
+    }) {
         colors.replaced_ghost = false;
         colors.tint_new = false;
     }
@@ -1442,7 +1483,18 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let waiting_plugin = plugin.is_some() && !pv.plugin_quiet(key, now) && pv.shown_key != Some(key);
     let pending_certify = pv.certify_retry == Some(key);
     let waiting_certify = pending_certify && !pv.certify_ready(key, now);
-    let waiting = waiting_plugin || waiting_certify;
+    // Bend: the bent display mesh at once, the kernel's solid once the inputs stand still.
+    let fast_up = pv.fast_key == Some(key) && pv.shown_key != Some(key);
+    let fast = if pv.shown_key != Some(key) && !fast_up { crate::deform_preview::compute(app, colors) } else { None };
+    // Curve/Lattice Deform: the kernel only works when asked, the fast preview serves until then.
+    let on_demand = crate::dialogs_lattice::holds_kernel(app);
+    let pv = &mut app.preview;
+    if let Some(built) = fast {
+        pv.show_fast(key, built);
+    }
+    let waiting_settle =
+        pv.fast_key == Some(key) && pv.shown_key != Some(key) && (on_demand || !pv.stood(key, now, crate::deform_preview::SETTLE_MS));
+    let waiting = waiting_plugin || waiting_certify || waiting_settle;
     if pv.running.is_none() && pv.shown_key != Some(key) && !waiting {
         let certify = pv.certify_retry.take() == Some(key);
         pv.started = crate::now_ms();
@@ -1480,7 +1532,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     let waiting_certify_timer = app.preview.certify_retry == Some(key) && app.preview.typing;
-    app.preview.busy = app.preview.running.is_some() || waiting_plugin || waiting_certify_timer;
+    app.preview.busy = app.preview.running.is_some() || waiting_plugin || waiting_certify_timer || (waiting_settle && !on_demand);
     // Both worker results and the web's synchronous results are ready before their first draw.
     if app.preview.shown_key == Some(key)
         && app.preview.active
@@ -2240,6 +2292,14 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+    }
+}
+
+impl Built {
+    /// A preview that is only a scene and its extent.
+    pub(crate) fn of_scene(scene: GpuScene, bounds: Aabb3) -> Built {
+        let nothing = ModelState::default();
+        Built { scene, bounds, ..build_copies(&nothing, &nothing, &[], Colors::from_tokens(&Tokens::get())) }
     }
 }
 

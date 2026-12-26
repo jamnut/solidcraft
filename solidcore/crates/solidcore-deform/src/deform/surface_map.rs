@@ -175,6 +175,8 @@ pub(crate) struct SurfaceJetIvl {
     pub(crate) suu: V3<Ivl>,
     pub(crate) suv: V3<Ivl>,
     pub(crate) svv: V3<Ivl>,
+    /// The third partials `S_uuu`, `S_uuv`, `S_uvv`, `S_vvv`: zero below order 3.
+    pub(crate) s3: [V3<Ivl>; 4],
 }
 
 impl<'a> SurfaceToSurfaceMap<'a> {
@@ -1683,6 +1685,32 @@ impl<'a> PreparedSurface<'a> {
         }))
     }
 
+    /// Prototype (lattice-deform): a procedural blend as its certified NURBS net, with the
+    /// net's bound `b` (`|S − net| ≤ b` pointwise at equal parameters). The net is prepared
+    /// exactly (no `form_slack`: the blend is not a polynomial of the net's degree, so the
+    /// derivative pads of `form_slack` would not be sound); the caller pays for `b` itself.
+    pub(crate) fn of_blend_net(k: &Kernel, surf: &'a Surface) -> Result<Option<(Self, f64)>> {
+        let SurfaceKind::ProceduralBlend(pb) = surf.kind_with_nurb(k)? else {
+            return Ok(None);
+        };
+        let bound = pb.bound();
+        if !(bound.is_finite() && bound >= 0.0) {
+            return Ok(None);
+        }
+        let Ok(nurbs) = Nurbs::of(pb.net()) else {
+            return Ok(None);
+        };
+        let min_span = min_positive_knot_span(&nurbs.u).min(min_positive_knot_span(&nurbs.v));
+        Ok(Some((
+            Self::Nurbs {
+                nurbs,
+                form_slack: 0.0,
+                min_span,
+            },
+            bound,
+        )))
+    }
+
     /// A bound on the float rounding of a point the surface's evaluator returns over `u`×`v`,
     /// plus that of `hit - P` and its two dot products for any `P` within `far` of the origin
     /// per coordinate. Rounding scales with the terms summed, not the result: the control net
@@ -1737,6 +1765,7 @@ impl<'a> PreparedSurface<'a> {
                     suu: VZ,
                     suv: VZ,
                     svv: VZ,
+                    s3: [VZ; 4],
                 }))
             }
             Self::Nurbs {
@@ -1744,7 +1773,9 @@ impl<'a> PreparedSurface<'a> {
                 form_slack,
                 min_span,
             } => {
-                let continuity = usize::from(order >= 2);
+                // A mean-value form of order `n` integrates the partials of order `n` across
+                // the box, so the face must be continuous to order `n - 1` across its lines.
+                let continuity = order.saturating_sub(1);
                 let partials =
                     match nurbs_partials_over_box(nurbs, u.lo, u.hi, v.lo, v.hi, order, continuity)
                     {
@@ -1758,6 +1789,16 @@ impl<'a> PreparedSurface<'a> {
                 let mut suu = partials.at(2, 0);
                 let mut suv = partials.at(1, 1);
                 let mut svv = partials.at(0, 2);
+                let mut s3 = if order >= 3 {
+                    [
+                        partials.at(3, 0),
+                        partials.at(2, 1),
+                        partials.at(1, 2),
+                        partials.at(0, 3),
+                    ]
+                } else {
+                    [VZ; 4]
+                };
 
                 if *form_slack > 0.0 {
                     let pad0 = Ivl::new(-*form_slack, *form_slack);
@@ -1795,12 +1836,28 @@ impl<'a> PreparedSurface<'a> {
                             suu = v3_add(suu, p2);
                             suv = v3_add(suv, p2);
                             svv = v3_add(svv, p2);
+                            if order >= 3 {
+                                let s3_pad = round_up(
+                                    8.0 * deg * deg * deg * *form_slack
+                                        / (*min_span * *min_span * *min_span),
+                                );
+                                let pad3 = Ivl::new(-s3_pad, s3_pad);
+                                let p3 = V3 {
+                                    x: pad3,
+                                    y: pad3,
+                                    z: pad3,
+                                };
+                                for d in &mut s3 {
+                                    *d = v3_add(*d, p3);
+                                }
+                            }
                         }
                     }
                 }
                 let ok = v3_finite(p)
                     && (order < 1 || (v3_finite(su) && v3_finite(sv)))
-                    && (order < 2 || (v3_finite(suu) && v3_finite(suv) && v3_finite(svv)));
+                    && (order < 2 || (v3_finite(suu) && v3_finite(suv) && v3_finite(svv)))
+                    && (order < 3 || s3.iter().all(|d| v3_finite(*d)));
                 Ok(ok.then_some(SurfaceJetIvl {
                     p,
                     su,
@@ -1808,13 +1865,14 @@ impl<'a> PreparedSurface<'a> {
                     suu,
                     suv,
                     svv,
+                    s3,
                 }))
             }
         }
     }
 }
 
-/// Outward-rounded enclosure of `S` and its partials up to `order` (`0`, `1`, or `2`)
+/// Outward-rounded enclosure of `S` and its partials up to `order` (`0` to `3`)
 /// over `[u.lo, u.hi] x [v.lo, v.hi]`.
 pub(crate) fn surface_jet_ivl(
     k: &Kernel,
@@ -1841,7 +1899,7 @@ fn min_positive_knot_span(knots: &[f64]) -> f64 {
     best
 }
 
-fn analytic_nurb_slack(
+pub(crate) fn analytic_nurb_slack(
     k: &Kernel,
     surf: &Surface,
     form: &crate::nurbs::b_spline_surface::BSplineSurface,

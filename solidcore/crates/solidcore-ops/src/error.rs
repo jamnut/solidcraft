@@ -735,6 +735,26 @@ pub enum Error {
     Datum(crate::datum::DatumRefusal),
     /// A development refused, and why: the kernel's reason and the record face it reads ([`crate::develop::DevelopRefusal`]).
     Develop(crate::develop::DevelopRefusal),
+    /// A deformation of a body (a bend, twist or taper) that failed on one face or edge of it,
+    /// with a point of that face or edge on the body as it was before the deformation, so a
+    /// caller can show which. The deformation's own failure is kept as `cause`.
+    DeformFailedAt {
+        /// Whether it failed on a face or on an edge.
+        part: Deformed,
+        /// A point inside the face, or the edge's midpoint.
+        at: [f64; 3],
+        /// The deformation's own failure.
+        cause: Box<Error>,
+    },
+}
+
+/// Which part of a body a deformation failed on ([`Error::DeformFailedAt`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deformed {
+    /// A face.
+    Face,
+    /// An edge.
+    Edge,
 }
 
 /// Writes [`Error::name`] as it is given, and for the tests a list of the variants its match has
@@ -979,6 +999,7 @@ impl Error {
             Error::ChamferAngleTooLarge { .. } => "ChamferAngleTooLarge",
             Error::OffsetRefused { .. } => "OffsetRefused",
             Error::BlendFailed { .. } => "BlendFailed",
+            Error::DeformFailedAt { .. } => "DeformFailedAt",
             Error::Dome(..) => "Dome",
         }
     }
@@ -1041,6 +1062,8 @@ impl Error {
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
             Error::OutOfFuel { .. } => Some(Remedy::MoreFuel),
             Error::BlendFailed { class, .. } | Error::Invariant { class, .. } => class.remedy(None),
+            // the deformation's own failure says what to do
+            Error::DeformFailedAt { cause, .. } => cause.remedy(),
             // what this kernel does not build: its own words say so
             Error::WallsTouch
             | Error::Unsupported(..)
@@ -2202,6 +2225,17 @@ impl std::fmt::Display for Error {
             Error::Dome(refusal) => write!(f, "{refusal}"),
             Error::Datum(refusal) => write!(f, "{refusal}"),
             Error::Develop(refusal) => write!(f, "{refusal}"),
+            Error::DeformFailedAt { part, at, cause } => {
+                let part = match part {
+                    Deformed::Face => "face",
+                    Deformed::Edge => "edge",
+                };
+                let [x, y, z] = at;
+                write!(
+                    f,
+                    "the deformation failed on the {part} at ({x:.3}, {y:.3}, {z:.3}): {cause}"
+                )
+            }
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
             Error::MeshReductionTriangleUncertain { triangle, vertices } => write!(
                 f,

@@ -38,6 +38,7 @@
 "solidcore-convert" = 16
 "solidcore-ssi" = 16
 "solidcore-step-export" = 16
+"solidcore-lattice" = 16
 "solidcore-ops" = 17
 "solidcore-tess" = 18
 "solidcore-step" = 18

@@ -2553,6 +2553,28 @@ fn hole_position_expressions(mut set: Value, kind: &FeatureKind) -> Value {
 /// A box placed by its centre stores that point in `corner` with `centred: true`. `solid.box`
 /// calls it `center`, so `timeline.edit` accepts `center` (or `centre`) directly, and refuses an
 /// ambiguous `corner` edit on a centred box unless `centred: false` is passed alongside (#32654).
+/// A Twist's or Taper's ends by the names `body.twist` and `body.taper` give them
+/// (`start_continuity`, `end_continuity`), set into the stored pair `continuity` [start, end];
+/// the end not named keeps its stored value.
+fn deform_end_fields(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Value> {
+    let (FeatureKind::TwistBody { continuity, .. } | FeatureKind::TaperBody { continuity, .. }) = kind else {
+        return Ok(set);
+    };
+    let Some(o) = set.as_object_mut() else {
+        return Ok(set);
+    };
+    let (start, end) = (o.remove("start_continuity"), o.remove("end_continuity"));
+    if start.is_none() && end.is_none() {
+        return Ok(set);
+    }
+    if o.contains_key("continuity") {
+        return Err(bad(cmd, "give `continuity` or `start_continuity`/`end_continuity`, not both"));
+    }
+    let [stored_start, stored_end] = continuity;
+    o.insert("continuity".into(), json!([start.unwrap_or_else(|| json!(stored_start)), end.unwrap_or_else(|| json!(stored_end))]));
+    Ok(set)
+}
+
 fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Value> {
     let FeatureKind::Box { centred: stored_centred, .. } = *kind else {
         return Ok(set);
@@ -2679,6 +2701,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     refuse_chamfer_both_second_sizes(&set, &before, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
     let set = box_center_field(set, &f.kind, cmd)?;
+    let set = deform_end_fields(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
@@ -5688,6 +5711,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::living_hinge::COMMANDS)
         .chain(super::solid_sweep::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
+        .chain(super::body_twist::COMMANDS)
+        .chain(super::body_taper::COMMANDS)
+        .chain(super::body_lattice::COMMANDS)
+        .chain(super::body_bend::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
@@ -5786,6 +5813,36 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(true));
+    }
+    // The Bend, Twist and Taper windows show neither the bodies carried rigidly nor a bend's picked
+    // limits: an edit that names none keeps the stored ones. A body now deformed is carried no more,
+    // and limits stay only with a bend that takes them (by its axis, without insets).
+    let carried = match &old.kind {
+        FeatureKind::BendBody { rigid, .. } if cid == "body.bend" => Some(rigid),
+        FeatureKind::TwistBody { rigid, .. } if cid == "body.twist" => Some(rigid),
+        FeatureKind::TaperBody { rigid, .. } if cid == "body.taper" => Some(rigid),
+        _ => None,
+    };
+    if let Some(rigid) = carried.filter(|r| !r.is_empty()) {
+        let deformed = crate::params::string_list(cmd, &params, "bodies")?;
+        let kept: Vec<_> = rigid.iter().filter(|r| !deformed.iter().any(|b| r.body == *b)).collect();
+        if let Some(parameters) = params.as_object_mut() {
+            parameters.entry("rigid").or_insert_with(|| json!(kept));
+        }
+    }
+    let round_axis = ["plane", "range"].iter().all(|key| params.get(*key).is_none_or(Value::is_null));
+    let names_limits = ["first_limit", "second_limit"].iter().any(|key| params.get(*key).is_some());
+    if let FeatureKind::BendBody { first_limit, second_limit, .. } = &old.kind
+        && cid == "body.bend"
+        && round_axis
+        && !names_limits
+        && let Some(parameters) = params.as_object_mut()
+    {
+        for (key, limit) in [("first_limit", first_limit), ("second_limit", second_limit)] {
+            if let Some(limit) = limit {
+                parameters.insert(key.into(), json!(limit));
+            }
+        }
     }
     // A stored length is sent through the command again, which reads a bare number in the
     // design's units; a stored bare number is millimetres, so say so.

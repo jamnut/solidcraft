@@ -183,6 +183,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 ui_kit::caption(ui, label, caption);
             }
         }
+        Control::List { id, rows, remove, loose, act } => *act = super::list_rows::show(ui, id, &rows, remove, loose),
         Control::OptionRow { key, label, checked, clicked } => *clicked = ui_kit::checkbox_row(ui, key, label, checked),
         Control::Multiline { label, value, focus_all, help, keyboard_hint, handle } => {
             let id = ui.scope_id().with("text_content");

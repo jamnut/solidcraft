@@ -508,6 +508,89 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
     Body::from_record(record)
 }
 
+/// The body of a deformation's `record`, with its `history` relative to `target` (each face
+/// the operand face it is, mapped, or a piece of one), so names, attachments and picks carry
+/// over. The operand's construction sources do not: they describe its faces where they were.
+fn deformed_body(record: Brep, history: solidcore_ops::history::History, target: &Body) -> Result<Body> {
+    let h = record::from_ops_edit(&record, history, &BTreeSet::new());
+    Ok(Body::from_record(record)?.with_history_counts(h, &record::counts(&[target]))?.inherit_regularization_protection(target))
+}
+
+/// `target` bent round an axis as `options` say, through [`solidcore_ops::bend::bend_body`].
+pub fn bend_body(target: &Body, options: &solidcore_ops::bend::BendOptions) -> Result<Body> {
+    if crate::watch::cancelled() {
+        return Err(crate::watch::cancelled_error("bend"));
+    }
+    target.require_brep("Bend")?;
+    let (record, history) = crate::guard("Bend", || {
+        // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
+        solidcore_ops::bend::bend_body_with_history(target.record(), options, solidcore_ops::Contract::Closed)
+            .map_err(|e| KernelError::Failed(format!("Bend: {e}")))
+    })?;
+    deformed_body(record, history, target)
+}
+
+/// `target` deformed by the lattice of points round it `options` describe, through [`solidcore_ops::lattice::lattice_body_with_history`].
+pub fn lattice_body(target: &Body, options: &solidcore_ops::lattice::LatticeOptions) -> Result<Body> {
+    if crate::watch::cancelled() {
+        return Err(crate::watch::cancelled_error("lattice"));
+    }
+    target.require_brep("Lattice")?;
+    let (record, history) = crate::guard("Lattice", || {
+        // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
+        solidcore_ops::lattice::lattice_body_with_history(target.record(), options, solidcore_ops::Contract::Closed)
+            .map_err(|e| KernelError::Failed(format!("Lattice: {e}")))
+    })?;
+    deformed_body(record, history, target)
+}
+
+/// `target` tapered along an axis as `options` say, through [`solidcore_ops::taper::taper_body`].
+pub fn taper_body(target: &Body, options: &solidcore_ops::taper::TaperOptions) -> Result<Body> {
+    if crate::watch::cancelled() {
+        return Err(crate::watch::cancelled_error("taper"));
+    }
+    target.require_brep("Taper")?;
+    let (record, history) = crate::guard("Taper", || {
+        // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
+        solidcore_ops::taper::taper_body_with_history(target.record(), options, solidcore_ops::Contract::Closed)
+            .map_err(|e| KernelError::Failed(format!("Taper: {e}")))
+    })?;
+    deformed_body(record, history, target)
+}
+
+/// `target` twisted about an axis as `options` say, through [`solidcore_ops::twist::twist_body`].
+pub fn twist_body(target: &Body, options: &solidcore_ops::twist::TwistOptions) -> Result<Body> {
+    if crate::watch::cancelled() {
+        return Err(crate::watch::cancelled_error("twist"));
+    }
+    target.require_brep("Twist")?;
+    let (record, history) = crate::guard("Twist", || {
+        // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
+        solidcore_ops::twist::twist_body_with_history(target.record(), options, solidcore_ops::Contract::Closed)
+            .map_err(|e| KernelError::Failed(format!("Twist: {e}")))
+    })?;
+    deformed_body(record, history, target)
+}
+
+/// The rigid motion (a row-vector 4×4 matrix) that carries a body through the bend `options`
+/// at `anchor` without deforming it, turned to stay seated on the bent surface when `normal`
+/// is given, through [`solidcore_ops::bend::bend_carry`].
+pub fn bend_carry(options: &solidcore_ops::bend::BendOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    crate::guard("Bend", || solidcore_ops::bend::bend_carry(options, anchor, normal).map_err(|e| KernelError::Failed(format!("Bend: {e}"))))
+}
+
+/// The rigid motion that carries a body through the taper `options` at `anchor` without
+/// deforming it or scaling it, through [`solidcore_ops::taper::taper_carry`].
+pub fn taper_carry(options: &solidcore_ops::taper::TaperOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    crate::guard("Taper", || solidcore_ops::taper::taper_carry(options, anchor, normal).map_err(|e| KernelError::Failed(format!("Taper: {e}"))))
+}
+
+/// The rigid motion that carries a body through the twist `options` at `anchor` without
+/// deforming it, through [`solidcore_ops::twist::twist_carry`].
+pub fn twist_carry(options: &solidcore_ops::twist::TwistOptions, anchor: [f64; 3], normal: Option<[f64; 3]>) -> Result<[[f64; 4]; 4]> {
+    crate::guard("Twist", || solidcore_ops::twist::twist_carry(options, anchor, normal).map_err(|e| KernelError::Failed(format!("Twist: {e}"))))
+}
+
 /// `body` with the history `h` over operands of `counts` faces and edges when its order is the
 /// record's, else with none.
 fn with_history(body: Body, same_order: bool, h: History, counts: &[(usize, usize)]) -> Result<Body> {

@@ -756,6 +756,26 @@ pub struct IconAction<'a> {
     pub clicked: &'a mut bool,
 }
 
+/// A row of [`Control::List`].
+pub struct ListRow {
+    pub label: String,
+    pub detail: String,
+    pub depth: usize,
+    pub selected: bool,
+    /// Without effect now: shown faint.
+    pub faint: bool,
+}
+
+/// What happened in a [`Control::List`], by the rows' places.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ListAct {
+    Pick(usize),
+    Remove(usize),
+    Under(usize, Option<usize>),
+    /// A right-click, with where on screen.
+    Menu(usize, [f32; 2]),
+}
+
 pub enum Control<'a> {
     Actions {
         buttons: Vec<(&'a str, &'a str, bool, &'a mut bool)>,
@@ -822,6 +842,16 @@ pub enum Control<'a> {
         states: &'a [bool],
         caption: &'a str,
         chosen: &'a mut Option<usize>,
+    },
+    /// Named rows, each picked by a click and taken away by its cross. With `loose` they form a
+    /// tree: a row dragged onto another goes under it, and dropped on the place `loose` names,
+    /// which shows below the list meanwhile, under none.
+    List {
+        id: &'a str,
+        rows: Vec<ListRow>,
+        remove: &'a str,
+        loose: Option<&'a str>,
+        act: &'a mut Option<ListAct>,
     },
     OptionRow {
         key: &'a str,

@@ -47,6 +47,17 @@ fn round_default(value: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].iter().map(|multiple| multiple * decade).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs())).unwrap_or(value)
 }
 
+/// The power of ten in the design's unit nearest `mm`: `100 mm` for 120 mm, `1000 mm` for 750 mm.
+pub(crate) fn nearest_decade(doc: &Document, mm: f64) -> String {
+    let scale = unit_info(unit(doc)).map_or(1.0, |(_, scale)| scale);
+    let value = mm / scale;
+    if !(value.is_finite() && value > 0.0) {
+        return in_design_unit(doc, "1");
+    }
+    let low = 10f64.det_powf(value.det_log10().floor());
+    shown(doc, if value - low <= 10.0 * low - value { low } else { 10.0 * low } * scale)
+}
+
 /// Apply the design unit to numeric defaults from declarative dialog descriptors.
 /// Called only for new dialogs; stored expressions keep their original units.
 pub(crate) fn defaults(doc: &Document, mut kind: crate::dialogs::Kind) -> crate::dialogs::Kind {

@@ -39,6 +39,7 @@
 pub mod affine;
 pub mod axial_section;
 pub mod bead;
+pub mod bend;
 pub mod blend;
 pub mod blend_definition;
 pub mod blend_surface;
@@ -63,6 +64,7 @@ pub mod curve_sweep;
 pub mod cylinder_circle;
 pub mod cylinder_wall;
 pub mod datum;
+mod deformed;
 pub mod develop;
 pub mod dome;
 #[cfg(test)]
@@ -143,6 +145,7 @@ pub use solidcore::eval::ray_spline;
 pub use solidcore::eval::ray_tensor;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
+pub mod lattice;
 pub mod record_check;
 pub mod revolve_plane;
 pub mod round_end;
@@ -167,6 +170,7 @@ pub mod sweep_definition;
 pub mod swept_volume;
 pub mod symmetry;
 pub mod tangent;
+pub mod taper;
 pub mod terminals;
 #[cfg(test)]
 mod terminals_tests;
@@ -175,6 +179,7 @@ pub mod trim;
 pub mod tspline_attach;
 pub mod tspline_fill;
 pub mod tspline_sheet;
+pub mod twist;
 pub mod untrim;
 pub mod vertex_chamfer;
 pub mod vertex_meet;
@@ -281,6 +286,7 @@ pub use check::CheckReport;
 pub use contact::bodies_touch_along_line;
 pub use contact::flush_contact_points;
 pub use contact::Gap;
+pub use error::Deformed;
 pub use error::EdgeCloses;
 pub use error::Error;
 pub use error::ErrorClass;

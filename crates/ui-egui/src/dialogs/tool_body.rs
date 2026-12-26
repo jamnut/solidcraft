@@ -94,6 +94,16 @@ pub trait ToolBody {
         None
     }
 
+    /// Where the next field goes down the dialog, for [`ToolBody::clicked_off`].
+    fn next_top(&self) -> Option<f32> {
+        None
+    }
+
+    /// Whether this frame's click is on the dialog, but not on the fields from `top` to here.
+    fn clicked_off(&self, _top: Option<f32>) -> bool {
+        false
+    }
+
     fn separator(&mut self) {}
     fn highlighted<'a>(&mut self, _name: &str, _lit: bool, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
         self.show(fields)

@@ -146,6 +146,10 @@ impl FeatureKind {
             ExprRole::Placement => placement.push(e.as_str()),
         });
         inputs.extend(placement);
+        // A twist's or taper's formula reads parameters too (and its own `u`).
+        if let FeatureKind::TwistBody { formula: Some(f), .. } | FeatureKind::TaperBody { formula: Some(f), .. } = self {
+            inputs.push(f.as_str());
+        }
         if let FeatureKind::Sketch { sketch, .. } = self {
             inputs.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values().map(String::as_str)));
@@ -2687,6 +2691,17 @@ impl Document {
                 "`{old}` can't be renamed to `{new}`: motion study curve formulas reserve `{new}` for local step/progress"
             )));
         }
+        // A twist's formula reads `u` as its variable: a parameter it reads renamed to `u` would
+        // be read as the variable instead.
+        if new == crate::expr::twist_law::VARIABLE
+            && old != new
+            && self
+                .features
+                .iter()
+                .any(|f| matches!(&f.kind, FeatureKind::TwistBody { formula: Some(e), .. } | FeatureKind::TaperBody { formula: Some(e), .. } if expr::references(e).iter().any(|r| r == old)))
+        {
+            return Err(DocError::Invalid(format!("`{old}` can't be renamed to `u`: a twist's or taper's formula reserves `u` for its variable")));
+        }
         // Check before mutating any parameter, expression or feature.
         for f in &self.features {
             if let Some(source) = f.kind.thread_size()
@@ -2802,6 +2817,16 @@ impl Document {
                         *e = r;
                         n += 1;
                     }
+                }
+            }
+            // In a twist's or taper's formula `u` is the variable, never the parameter `u`.
+            if let FeatureKind::TwistBody { formula: Some(e), .. } | FeatureKind::TaperBody { formula: Some(e), .. } = &mut f.kind
+                && old != crate::expr::twist_law::VARIABLE
+            {
+                let r = numeric(e);
+                if r != *e {
+                    *e = r;
+                    n += 1;
                 }
             }
         }

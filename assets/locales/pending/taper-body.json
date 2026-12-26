@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.body.taper": "Taper Body",
+    "feature_name.Taper": "Taper{number}"
+  },
+  "ar": {
+    "cmd.body.taper": "استدقاق الجسم",
+    "feature_name.Taper": "استدقاق {number}"
+  },
+  "de": {
+    "cmd.body.taper": "Körper verjüngen",
+    "feature_name.Taper": "Verjüngung {number}"
+  },
+  "fr": {
+    "cmd.body.taper": "Effiler le corps",
+    "feature_name.Taper": "Effilement{number}"
+  },
+  "he": {
+    "cmd.body.taper": "חידוד גוף",
+    "feature_name.Taper": "חידוד{number}"
+  },
+  "ja": {
+    "cmd.body.taper": "ボディをテーパー",
+    "feature_name.Taper": "テーパー{number}"
+  },
+  "ko": {
+    "cmd.body.taper": "바디 테이퍼",
+    "feature_name.Taper": "테이퍼{number}"
+  },
+  "vi": {
+    "cmd.body.taper": "Vuốt thon thân",
+    "feature_name.Taper": "Vuốt thon{number}"
+  },
+  "zh": {
+    "cmd.body.taper": "渐缩实体",
+    "feature_name.Taper": "渐缩{number}"
+  }
+}

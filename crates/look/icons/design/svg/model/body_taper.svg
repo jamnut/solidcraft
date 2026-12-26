@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Taper Body</title>
+  <path d="M32 56.17L32 43.31L49.82 33.03L49.82 45.88L32 56.17Z" fill="#8e9faf"/>
+  <path d="M32 56.17L32 43.31L49.82 33.03L49.82 45.88L32 56.17Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M14.18 45.88L14.18 33.03L32 43.31L32 56.17L14.18 45.88Z" fill="#b8c3cf"/>
+  <path d="M14.18 45.88L14.18 33.03L32 43.31L32 56.17L14.18 45.88Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M49.82 33.03L32 43.31L32 17.08L40.02 12.46L49.82 33.03Z" fill="#236ead"/>
+  <path d="M49.82 33.03L32 43.31L32 17.08L40.02 12.46L49.82 33.03Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 43.31L32 17.08L23.98 12.46L14.18 33.03L32 43.31Z" fill="#328bd3"/>
+  <path d="M32 43.31L32 17.08L23.98 12.46L14.18 33.03L32 43.31Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 17.08L40.02 12.46L32 7.83L23.98 12.46L32 17.08Z" fill="#b9ddf8"/>
+  <path d="M32 17.08L40.02 12.46L32 7.83L23.98 12.46L32 17.08Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

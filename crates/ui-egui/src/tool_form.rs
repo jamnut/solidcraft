@@ -20,6 +20,7 @@ mod palette;
 mod readouts;
 mod report;
 pub(crate) use report::filter_claimed_escape;
+mod list_rows;
 pub(crate) mod shaft_figure;
 mod sketch_controls;
 pub(crate) use solidcraft_ui_intent::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};

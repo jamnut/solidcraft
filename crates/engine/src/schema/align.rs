@@ -389,3 +389,29 @@ impl<'de> Deserialize<'de> for AlignParams {
         })
     }
 }
+
+/// A body a deform (Bend, Twist or Taper Body) carries along without deforming it: its name, or
+/// `{body, anchor?}`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RigidBodyParam {
+    /// The body, by name, followed at its centre of mass.
+    Name(String),
+    /// The body, followed at an anchor.
+    Anchored(RigidBodyAnchored),
+}
+
+/// A rigid body with where it follows the deformation.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RigidBodyAnchored {
+    /// The body, by name.
+    pub body: String,
+    /// Where on it the deformation is followed, a frame as Align's `from_frame` takes one: the
+    /// body is moved and turned as the deformation moves and turns space at the frame's origin,
+    /// and keeps the frame's z (a seat face's outward normal) on the deformed surface. Left out:
+    /// the body's centre of mass.
+    #[serde(default)]
+    #[schemars(with = "Option<FrameSchema>")]
+    pub anchor: Option<Value>,
+}

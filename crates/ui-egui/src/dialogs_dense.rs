@@ -116,6 +116,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::EndCap(_) => Some("frame.end_cap"),
         Kind::EndPlate(_) => Some("frame.end_plate"),
         Kind::Dogbone(_) => Some("solid.dogbone"),
+        Kind::DeformBody(k) => Some(k.op.command()),
+        Kind::LatticeBody(_) => Some(crate::dialogs_lattice::COMMAND),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
         Kind::LivingHinge(_) => Some("solid.living_hinge"),
@@ -1007,6 +1009,16 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         for rows in crate::dialogs_shaft_spline::shown_picks(&d.inputs) {
             picks_range(host, d, &app.session, rows, PickLayout::Inline);
         }
+    } else if let Some(mode) = crate::dialogs_deform_body::deform_mode(d) {
+        // Bodies, then the mode, then the picks it chooses.
+        use crate::dialogs_deform_body::BendMode;
+        picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+        let mut at = usize::from(mode == BendMode::Explicit);
+        let names = [tr!(app, "ui.deform_body.mode_interactive"), tr!(app, "ui.deform_body.mode_explicit")];
+        render(host, [Field::choice("deform_mode", tr!(app, "ui.deform_body.mode"), &mut at, &names)]);
+        crate::dialogs_deform_body::switch_mode(d, if at == 1 { BendMode::Explicit } else { BendMode::Interactive });
+        let n = d.inputs.len();
+        picks_range(host, d, &app.session, 1..n, PickLayout::Inline);
     } else if let Kind::CellGrid(c) = &d.kind {
         // The cell's profile shows with the Sketch shape only.
         let shown = crate::dialogs_cell_grid::shown_picks(c);
@@ -2746,6 +2758,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
+        Kind::DeformBody(k) => enter |= crate::dialogs_deform_body::rows(app, host, k, &d.inputs, &d.extra),
+        Kind::LatticeBody(k) => enter |= crate::dialogs_lattice::rows(app, host, k, &mut d.inputs, &mut d.active),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k, &mut d.inputs),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),

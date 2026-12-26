@@ -570,6 +570,13 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
     Some(high.min(length) - low.max(0.0))
 }
 
+/// `p` scaled about `centre`, by its own amount along each of X, Y and Z.
+#[must_use]
+pub fn scaled_about(p: Vec3, centre: Vec3, [x, y, z]: [f64; 3]) -> Vec3 {
+    let q = p - centre;
+    centre + Vec3::new(q.x * x, q.y * y, q.z * z)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

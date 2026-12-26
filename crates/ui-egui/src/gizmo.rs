@@ -345,7 +345,13 @@ pub(crate) fn cancel(ctx: &egui::Context, id: egui::Id) {
 
 /// Hit-test before registering the dynamic egui drag widget or changing the camera.
 pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
-    mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
+    handle_at(proj, t, p).is_some()
+}
+
+/// The handle under `p`, if any.
+pub(crate) fn handle_at(proj: &Proj, t: &Triad, p: Pos2) -> Option<Handle> {
+    let sh = shapes(proj, t, mm_per_px(proj, t.center)? * LEN_PX)?;
+    hit(&sh, p)
 }
 
 /// The region the triad's handles occupy on screen: where a press takes one of them. A value
