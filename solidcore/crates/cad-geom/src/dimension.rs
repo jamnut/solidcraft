@@ -65,6 +65,42 @@ pub fn nearest_within(
         .map(|(i, _)| i)
 }
 
+/// How far the screen point `at` lies from `from` along `toward` (unit).
+#[must_use]
+pub fn screen_along(from: [f64; 2], at: [f64; 2], toward: [f64; 2]) -> f64 {
+    (at[0] - from[0]) * toward[0] + (at[1] - from[1]) * toward[1]
+}
+
+/// The point of the line through the screen points `line` nearest to `at`: how far along the line it
+/// is, from 0 at its first point to 1 at its last with every piece counting the same, and its distance
+/// from `at`. An infinite distance for a line of fewer than two points.
+#[must_use]
+pub fn screen_line_share(line: &[[f64; 2]], at: [f64; 2]) -> (f64, f64) {
+    let pieces = line.len().saturating_sub(1) as f64;
+    let mut best = (0.0, f64::INFINITY);
+    for (n, (a, b)) in line.iter().zip(line.iter().skip(1)).enumerate() {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let r = (screen_along(*a, at, d) / (d[0] * d[0] + d[1] * d[1]).max(1e-9)).clamp(0.0, 1.0);
+        let far = screen_distance(at, [a[0] + d[0] * r, a[1] + d[1] * r]);
+        if far < best.1 {
+            best = ((n as f64 + r) / pieces, far);
+        }
+    }
+    best
+}
+
+/// Whether the screen point `at` lies in the convex outline `corners` (in order, either way round) or
+/// on its edge.
+#[must_use]
+pub fn in_convex_outline(corners: &[[f64; 2]], at: [f64; 2]) -> bool {
+    let next = corners.iter().cycle().skip(1);
+    let sides = corners
+        .iter()
+        .zip(next)
+        .map(|(a, b)| (b[0] - a[0]) * (at[1] - a[1]) - (b[1] - a[1]) * (at[0] - a[0]));
+    sides.clone().all(|s| s >= 0.0) || sides.clone().all(|s| s <= 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +137,29 @@ mod tests {
         assert_eq!(screen_unit([3.0, 4.0]), Some([0.6, 0.8]));
         assert_eq!(screen_unit([0.0, 0.0]), None);
         assert!((screen_distance([0.0, 0.0], [3.0, 4.0]) - 5.0).abs() < 1e-12);
+    }
+
+    /// Along a line of two pieces the share counts each piece as half, whatever its length.
+    #[test]
+    fn a_place_on_a_line_is_a_share_of_its_pieces() {
+        let line = [[0.0, 0.0], [10.0, 0.0], [10.0, 2.0]];
+        assert_eq!(screen_line_share(&line, [5.0, 3.0]), (0.25, 3.0));
+        assert_eq!(screen_line_share(&line, [13.0, 1.0]), (0.75, 3.0));
+        assert_eq!(screen_line_share(&line, [-4.0, -3.0]), (0.0, 5.0));
+        assert_eq!(
+            screen_line_share(&line[..1], [0.0, 0.0]),
+            (0.0, f64::INFINITY)
+        );
+        assert_eq!(screen_along([1.0, 1.0], [4.0, 9.0], [1.0, 0.0]), 3.0);
+    }
+
+    #[test]
+    fn an_outline_holds_its_inside_either_way_round() {
+        let mut quad = [[0.0, 0.0], [4.0, 1.0], [5.0, 5.0], [0.0, 4.0]];
+        for _ in 0..2 {
+            assert!(in_convex_outline(&quad, [2.0, 2.0]) && in_convex_outline(&quad, [0.0, 2.0]));
+            assert!(!in_convex_outline(&quad, [2.0, 0.0]) && !in_convex_outline(&quad, [6.0, 3.0]));
+            quad.reverse();
+        }
     }
 }

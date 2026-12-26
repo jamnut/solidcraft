@@ -4,6 +4,10 @@
 
 use super::*;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
+use cad_geom::{
+    deform_place::{TurnedPlane, box_along, ring_ways, square_across, tilted_axis, turned_plane},
+    slice_map::bend_along,
+};
 use cad_values::Seg2;
 
 /// Qualify the portable result, which can differ from the native body checked
@@ -117,16 +121,6 @@ pub(super) fn eval_refined_weld(
     Ok(())
 }
 
-/// Two directions square to the unit direction `u` and to each other, fixed by `u` alone, so a
-/// ring's turn keeps its meaning while the bodies change.
-#[must_use]
-pub fn ring_across(u: Vec3) -> (Vec3, Vec3) {
-    let seed = if u.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    let v = seed - u * seed.dot(u);
-    let e1 = v * (1.0 / v.length());
-    (e1, u.cross(e1))
-}
-
 /// A [`crate::BendRing`] worked out round the bodies' box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BendRingAt {
@@ -163,20 +157,9 @@ pub fn bend_ring((min, max): (Vec3, Vec3), dir: Vec3, position: f64, distance: f
         return Err(DocError::Invalid("Bend: the axis distance must be greater than the neutral plane offset".into()));
     }
     let middle = (min + max) * 0.5;
-    let (e1, e2) = ring_across(along);
-    let (sin, cos) = cad_geom::det::sin_cos(turn);
-    let towards = e1 * cos + e2 * sin;
+    let (towards, axis_dir) = ring_ways(along, turn);
     let centre = middle + along * position;
-    Ok(BendRingAt {
-        middle,
-        along,
-        centre,
-        towards,
-        axis_dir: along.cross(towards),
-        axis: centre + towards * distance,
-        neutral: centre + towards * offset,
-        radius,
-    })
+    Ok(BendRingAt { middle, along, centre, towards, axis_dir, axis: centre + towards * distance, neutral: centre + towards * offset, radius })
 }
 
 /// A [`crate::BendPlane`] worked out on the bodies' box.
@@ -241,21 +224,6 @@ fn inset_limits(origin: Vec3, along: Vec3, ends: (f64, f64), run: (f64, f64)) ->
     vec![BendLimitAt::Point(origin + along * first), BendLimitAt::Point(origin + along * last)]
 }
 
-/// The two directions across `u` and `u` itself ([`place_across`]) turned by `tilt` (radians) as a
-/// [`crate::BendPlane`] is: about `u` first, then the second, then the first, which is
-/// [`placed_axis`]'s order with the turn about the axis itself before it.
-#[must_use]
-pub fn plane_turned(u: Vec3, tilt: [f64; 3]) -> [Vec3; 3] {
-    let (a, b) = place_across(u);
-    let ((s1, c1), (s2, c2), (s3, c3)) = (tilt[0].det_sin_cos(), tilt[1].det_sin_cos(), tilt[2].det_sin_cos());
-    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|[x, y, z]| {
-        let (x, y) = (x * c3 - y * s3, x * s3 + y * c3);
-        let (x, z) = (x * c2 + z * s2, z * c2 - x * s2);
-        let (y, z) = (y * c1 - z * s1, y * s1 + z * c1);
-        a * x + b * y + u * z
-    })
-}
-
 /// The bend of a plane running along `dir` on the box `(min, max)`: `offset` (mm), `tilt` and the
 /// angle or radius of `amount` (radians or mm) as [`crate::BendPlane`] keeps them, between the
 /// insets `inset` (mm) of [`crate::BendRange`].
@@ -280,11 +248,7 @@ pub fn bend_plane(
         return Err(DocError::Invalid("Bend: the neutral plane's values must be finite".into()));
     }
     let u = dir * (1.0 / l);
-    let (a, b) = place_across(u);
-    let [first, second, along] = plane_turned(u, tilt);
-    let normal = if faces_second { second } else { first };
-    let origin = (min + max) * 0.5 + a * offset[0] + b * offset[1] + u * offset[2];
-    let ends = box_along((min, max), origin, along);
+    let TurnedPlane { origin, along, normal, axis, ends } = turned_plane((min, max), u, faces_second, offset, tilt);
     if ends.1 - ends.0 <= 1e-9 {
         return Err(DocError::Invalid("Bend: the bodies have no length along the neutral plane".into()));
     }
@@ -298,18 +262,7 @@ pub fn bend_plane(
     // leaves it at its nearer end.
     let foot = 0.0_f64.max(run.0).min(run.1);
     let from_foot = |(a, b): (f64, f64)| (a - foot, b - foot);
-    Ok(BendPlaneAt { origin: origin + along * foot, along, normal, axis: along.cross(normal), ends: from_foot(ends), run: from_foot(run), curvature })
-}
-
-/// Whether a box of `size` is thinnest along the second of the two directions across `u`
-/// ([`place_across`]): the way a [`crate::BendPlane`] left without one faces. As thin both ways, the
-/// one nearer Z.
-#[must_use]
-pub fn thinnest_is_second(size: Vec3, u: Vec3) -> bool {
-    let (a, b) = place_across(u);
-    let thick = |d: Vec3| (size.x * d.x).abs() + (size.y * d.y).abs() + (size.z * d.z).abs();
-    let (first, second) = (thick(a), thick(b));
-    if (first - second).abs() <= 1e-9 * first.max(second) { b.z.abs() > a.z.abs() + 1e-9 } else { second < first }
+    Ok(BendPlaneAt { origin: origin + along * foot, along, normal, axis, ends: from_foot(ends), run: from_foot(run), curvature })
 }
 
 /// The side a ring left without a direction runs along: the box's longest, Z before Y before X.
@@ -588,7 +541,7 @@ fn bend_round(o: Vec3, d: Vec3, n: (Vec3, Vec3, bool)) -> Result<kernel::service
 fn bend_foot(o: Vec3, d: Vec3, n: (Vec3, Vec3, bool)) -> Result<(Vec3, Vec3)> {
     let opts = bend_round(o, d, n)?;
     let [p, normal, axis] = [opts.origin, opts.normal, opts.axis].map(|[x, y, z]| Vec3::new(x, y, z));
-    Ok((p, normal.cross(axis)))
+    Ok((p, bend_along(normal, axis)))
 }
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
@@ -2209,11 +2162,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // A tilted axis takes the direction with it: its share square to the axis.
             let across = match across {
                 Some(d) if range.as_ref().is_some_and(|r| r.placement.is_some()) => {
-                    let square = d - axis_dir * d.dot(axis_dir);
-                    if square.length() < 1e-6 {
-                        return Err(DocError::Invalid("Taper: the direction to scale along runs along the axis".into()));
-                    }
-                    Some(square * (1.0 / square.length()))
+                    let square = square_across(d, axis_dir);
+                    Some(square.ok_or_else(|| DocError::Invalid("Taper: the direction to scale along runs along the axis".into()))?)
                 }
                 d => d,
             };
@@ -2493,43 +2443,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 const SHEET_REACH_TRIES: usize = 64;
 const SHEET_REACH_GROWTH: f64 = 8.0;
 
-/// Where the corners of the box `(min, max)` start and end along the line through `origin` in the
-/// unit direction `dir`, from `origin`.
-#[must_use]
-pub fn box_along((min, max): (Vec3, Vec3), origin: Vec3, dir: Vec3) -> (f64, f64) {
-    let mid = ((min + max) * 0.5 - origin).dot(dir);
-    let size = max - min;
-    let half = 0.5 * ((size.x * dir.x).abs() + (size.y * dir.y).abs() + (size.z * dir.z).abs());
-    (mid - half, mid + half)
-}
-
-/// The two directions a [`crate::AxisPlacement`] moves and tilts an axis along `u` by: square to
-/// `u` and each other, right-handed in the order first, second, `u`. For an axis along X, Y or Z
-/// they are the other two, the positive way.
-#[must_use]
-pub fn place_across(u: Vec3) -> (Vec3, Vec3) {
-    let seed = if u.x.abs() > 0.9 {
-        Vec3::Y
-    } else if u.y.abs() > 0.9 {
-        Vec3::Z
-    } else {
-        Vec3::X
-    };
-    let v = seed - u * seed.dot(u);
-    let first = v * (1.0 / v.length());
-    (first, u.cross(first))
-}
-
-/// An axis along `u` moved by `offset` (mm) and tilted by `tilt` (radians) as
-/// [`crate::AxisPlacement`] says: the point it tilts about, from the bodies' middle, and its unit
-/// direction.
-#[must_use]
-pub fn placed_axis(u: Vec3, offset: [f64; 3], tilt: [f64; 2]) -> (Vec3, Vec3) {
-    let (a, b) = place_across(u);
-    let ((s1, c1), (s2, c2)) = (tilt[0].det_sin_cos(), tilt[1].det_sin_cos());
-    (a * offset[0] + b * offset[1] + u * offset[2], a * s2 + (u * c1 - b * s1) * c2)
-}
-
 /// Where a twist at a rate is measured from along its axis: the bodies' ends, or the places picked
 /// for them (`picked`, the first and the last), in order.
 #[must_use]
@@ -2604,7 +2517,7 @@ fn deform_ends(
             if offset.iter().chain(&tilt).any(|v| !v.is_finite()) {
                 return Err(DocError::Invalid(format!("{feature}: the axis's offsets and tilts must be finite")));
             }
-            let (by, dir) = placed_axis(dir, offset, tilt);
+            let (by, dir) = tilted_axis(dir, offset, tilt);
             (origin + by, dir)
         }
         None => (origin, dir),

@@ -3,16 +3,18 @@
 //! points that does all three: arrows, squares and the ball move, rings turn, and the small squares
 //! past the arrows scale, one direction each, with a larger one that scales all three. One point
 //! alone has nothing to turn or scale, so only the arrows show.
+use cad_geom::dimension::{screen_along, screen_distance, screen_unit};
+use cad_geom::vec_geom::scaled_about;
+use cad_geom::vector::dot;
 use cad_values::Vec3;
 use egui::{Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, vec2};
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_lattice::{Drag, Grid, LatticeBody, grid};
 use crate::gizmo::{self, Change, Triad};
-use crate::lattice_curves::{self, shape};
+use crate::lattice_curves::{self, screen, shape};
 use crate::selection::SelInput;
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::viewport::{Hit, Proj};
@@ -77,7 +79,7 @@ fn at(proj: &Proj, k: &LatticeBody, g: &Grid, base: &[Vec3], pos: Pos2) -> Optio
     let near: Vec<(usize, f32, f64)> = positions(k, base)
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| Some((i, proj.to_screen(*p)?.distance(pos), p.dot(view))))
+        .filter_map(|(i, p)| Some((i, screen_distance(screen(proj.to_screen(*p)?), screen(pos)) as f32, depth(*p, view))))
         .filter(|(i, d, _)| *d <= if front[*i] || k.picked.contains(i) { REACH } else { REACH * 0.5 })
         .collect();
     let least = near.iter().map(|n| n.1).fold(f32::MAX, f32::min);
@@ -123,6 +125,15 @@ fn triad(k: &LatticeBody, base: &[Vec3]) -> Option<Triad> {
     Some(Triad::world(sum * (1.0 / n as f64), true, n > 1 || k.soft.on))
 }
 
+/// How far from the eye `p` lies among others, looking along `view`.
+fn depth(p: Vec3, view: Vec3) -> f64 {
+    dot(p.into(), view.into())
+}
+
+fn unit(v: Vec2) -> Option<Vec2> {
+    screen_unit([v.x.into(), v.y.into()]).map(|[x, y]| vec2(x as f32, y as f32))
+}
+
 /// The scale squares: which direction (3: all), its place, the way out from the middle and how far
 /// that is, on screen.
 fn squares(proj: &Proj, t: &Triad) -> Vec<(usize, Pos2, Vec2, f32)> {
@@ -135,10 +146,10 @@ fn squares(proj: &Proj, t: &Triad) -> Vec<(usize, Pos2, Vec2, f32)> {
             let at = proj.to_screen(t.center + t.frame[a] * (OUT * l))?;
             let v = at - c;
             // Pointing at the eye there is no way out to drag along.
-            (v.length() > 30.0).then(|| (a, at, v.normalized(), v.length()))
+            (v.length() > 30.0).then_some((a, at, unit(v)?, v.length()))
         })
         .collect();
-    out.push((3, c + ALL_AT, ALL_AT.normalized(), ALL_AT.length()));
+    out.extend(unit(ALL_AT).map(|way| (3, c + ALL_AT, way, ALL_AT.length())));
     out
 }
 
@@ -257,14 +268,14 @@ fn scale(
                 k.record(inputs);
                 k.drag = Some(begin(k, g, base, t));
             }
-            let mut by = (1.0 + f64::from((p - from).dot(out) / far)).max(0.01);
+            let mut by = (1.0 + screen_along(screen(from), screen(p), screen(out.to_pos2())) / f64::from(far)).max(0.01);
             if !crate::tool_modifiers::manipulator_free() {
                 by = ((by / 0.05).round() * 0.05).max(0.05);
             }
             let f: [f64; 3] = std::array::from_fn(|i| if a == 3 || a == i { by } else { 1.0 });
             let c = k.drag.as_ref().map_or(t.center, |d| d.centre);
             let part = |w: f64, i: usize| 1.0 + w * (f[i] - 1.0);
-            k.drag_to(base, |p, w| c + Vec3::new((p.x - c.x) * part(w, 0), (p.y - c.y) * part(w, 1), (p.z - c.z) * part(w, 2)));
+            k.drag_to(base, |p, w| scaled_about(p, c, [0, 1, 2].map(|i| part(w, i))));
             painter.text(p + vec2(16.0, -16.0), egui::Align2::LEFT_BOTTOM, format!("{by:.2}"), egui::FontId::proportional(13.0), tk.accent);
             if r.drag_stopped() {
                 k.drag = None;
@@ -284,7 +295,7 @@ fn draw(painter: &egui::Painter, proj: &Proj, k: &LatticeBody, g: &Grid, base: &
     // A curve being worked on stands out from the lattice.
     let t = if k.curve.is_some() { Tokens { manipulator: t.manipulator.gamma_multiply(0.45), ..t } } else { t };
     let view = proj.ray(proj.rect.center()).1;
-    let depth: Vec<f64> = all.iter().map(|p| p.dot(view)).collect();
+    let depth: Vec<f64> = all.iter().map(|p| depth(*p, view)).collect();
     let front = facing(proj, g);
     // How far each point follows the picked ones, while soft selection is on and there are any.
     let follow = if k.soft.on && !k.picked.is_empty() { k.weights(g) } else { Vec::new() };

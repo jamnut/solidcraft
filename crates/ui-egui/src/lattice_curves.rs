@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use cad_geom::dimension::{screen_distance, screen_line_share};
 use cad_values::Vec3;
 use egui::{Pos2, Rect, Sense, Stroke, Vec2, vec2};
 use solidcraft_engine::Sel;
@@ -491,18 +492,16 @@ fn line(proj: &Proj, g: &Grid, s: &Shape, by: &[[f64; 3]], i: usize) -> Vec<Pos2
     (0..=PIECES).filter_map(|n| proj.to_screen(moved(g, s, by, vec3(guides.at(i, n as f64 / PIECES as f64))))).filter(|p| p.is_finite()).collect()
 }
 
+/// A place on the screen, as the maths on it takes it.
+pub(crate) fn screen(p: Pos2) -> [f64; 2] {
+    [p.x.into(), p.y.into()]
+}
+
 /// How far along the line, 0 to 1, the place nearest to `p` is, and its distance.
 fn along(line: &[Pos2], p: Pos2) -> (f64, f32) {
-    let mut best = (0.0, f32::INFINITY);
-    for (n, w) in line.windows(2).enumerate() {
-        let d = w[1] - w[0];
-        let r = ((p - w[0]).dot(d) / d.length_sq().max(1e-9)).clamp(0.0, 1.0);
-        let far = p.distance(w[0] + d * r);
-        if far < best.1 {
-            best = ((n as f64 + f64::from(r)) / (line.len() - 1) as f64, far);
-        }
-    }
-    best
+    let line: Vec<[f64; 2]> = line.iter().map(|p| screen(*p)).collect();
+    let (share, far) = screen_line_share(&line, screen(p));
+    (share, far as f32)
 }
 
 /// The curve under the pointer.
@@ -547,7 +546,7 @@ impl Round {
 
     /// The angle nearest to the pointer; `last` settles which of two that look alike.
     fn angle(&self, p: Pos2, last: f64) -> f64 {
-        let near = |a: &(f64, Pos2)| f64::from(a.1.distance(p)) + (a.0 - last).abs() * 0.02;
+        let near = |a: &(f64, Pos2)| screen_distance(screen(a.1), screen(p)) + (a.0 - last).abs() * 0.02;
         let a = self.at.iter().min_by(|a, b| near(a).total_cmp(&near(b))).map_or(last, |a| a.0);
         // Past half a turn it stops rather than jump to the other side.
         if (a - last).abs() > 180.0 { 180.0_f64.copysign(last) } else { a }
