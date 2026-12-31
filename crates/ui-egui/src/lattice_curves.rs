@@ -153,6 +153,15 @@ pub(crate) fn sync(k: &mut LatticeBody, inputs: &[SelInput]) {
     }
 }
 
+/// A click on a curve that is in already shows it: taking it out, with its pivots, is for the list.
+pub(crate) fn picked_again(k: &mut LatticeBody, s: &Sel) -> bool {
+    let i = k.curves.iter().position(|c| c.is(s));
+    if i.is_some() && k.curve != i {
+        k.show_curve(i);
+    }
+    i.is_some()
+}
+
 /// The lattice as the curves bend it.
 pub(crate) struct Shape {
     /// `None` without curves, or when one cannot guide: `error` says why.

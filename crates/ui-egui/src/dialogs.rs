@@ -3809,6 +3809,12 @@ impl Dialog {
         if self.active_input().is_some_and(|i| i.rejects(&sel)) {
             return;
         }
+        if self.active == 1
+            && let Kind::LatticeBody(k) = &mut self.kind
+            && crate::lattice_curves::picked_again(k, &sel)
+        {
+            return;
+        }
         // Align Scan takes source points even when the viewport shows them in a new placement.
         if let Kind::ScanAlign(form) = &self.kind
             && let Sel::PointCloudPoint { cloud, index, point } = &mut sel
@@ -4108,6 +4114,8 @@ impl Dialog {
             }
             return;
         }
+        // A box adds guide curves: those already in keep their pivots.
+        let add = add || (self.active == 1 && matches!(self.kind, Kind::LatticeBody(_)));
         if self.active == 1 && transform_face::pivot_input(self).is_some() {
             // A marquee is not a click on one offered point.
             return;

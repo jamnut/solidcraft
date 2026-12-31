@@ -313,6 +313,40 @@ fn guide_curves_bend_the_lattice() {
     assert_eq!(lattice(&mut h).curves, full);
 }
 
+/// A click on a guide curve that is in already, on its sketch or where it is drawn, or a box over
+/// it shows it and keeps its pivots.
+#[test]
+fn a_curve_picked_again_keeps_its_pivots() {
+    let (mut h, _) = guided();
+    lattice(&mut h).curves[0].pivots = vec![LatticePivot { amount: 40.0, ..LatticePivot::new(0.3) }, LatticePivot::new(0.8)];
+    h.frames(2);
+    let before = lattice(&mut h).curves.clone();
+    let mut d = h.app.dialog.take().unwrap();
+    d.active = 1;
+    let (first, second) = (d.inputs[1].items[0].clone(), d.inputs[1].items[1].clone());
+    d.pick(&h.app.session, first);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let k = lattice(&mut h);
+    assert_eq!((&k.curves, k.curve, k.click), (&before, Some(0), 2));
+
+    let mut d = h.app.dialog.take().unwrap();
+    d.take_box(&h.app.session, vec![second], false);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(lattice(&mut h).curves, before);
+
+    for i in [1, 0] {
+        lattice(&mut h).show_curve(Some(1 - i));
+        h.frames(2);
+        let p = at(&format!("lattice:curve_{i}"));
+        h.step(&json!({"click": [p.x, p.y]})).unwrap();
+        h.frames(3);
+        let k = lattice(&mut h);
+        assert_eq!((&k.curves, k.curve), (&before, Some(i)));
+    }
+}
+
 /// Rows of the list: a click shows a curve, a drag onto another attaches it, a cross takes it out.
 #[test]
 fn guide_curves_are_listed() {
