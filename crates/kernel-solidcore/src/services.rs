@@ -16,6 +16,8 @@
 //! and `cargo xtask layers` keeps the other crates off solidcore. Grouped as `solidcore-ops` groups
 //! them, under the same module names, so a call keeps its path below `services`.
 
+pub mod deform_draw;
+pub mod deform_place;
 pub mod form_affine;
 
 pub use solidcore_ops::Error;

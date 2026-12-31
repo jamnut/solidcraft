@@ -27,13 +27,13 @@ use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_deform_body::{BendView, DeformBody, Op, Placed, Range, bend_view, degrees, range, scale_name, scale_text};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::viewport::Proj;
-use cad_geom::axis_geom::{is_square_to, span_along_axis, turn_near};
-use cad_geom::deform_place::{across_from, components, plane_turned, ring_across};
+use cad_geom::axis_geom::{is_square_to, span_along_axis};
 use cad_geom::det::{self, DetMath};
 use cad_geom::dimension::{in_convex_outline, screen_distance, screen_unit};
 use cad_values::{Plane, Vec3};
 use egui::{Pos2, Shape, Stroke, vec2};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::services::deform_place::{across_from, components, plane_turned, ring_across, turn_near};
 use solidcraft_theme::Tokens;
 
 use crate::lattice_curves::screen;
@@ -323,8 +323,8 @@ fn gizmo_order(at: &Placed) -> [usize; 3] {
 /// bodies, and the rings that tilt it from `tilt`. An axis has two, the second turned with the first's
 /// angle so that each adds to its own tilt. A plane has three, which turn with it ([`turned_by`]).
 fn place_triads(at: &Placed, tilt: [f64; 3], plane: bool) -> [crate::gizmo::Triad; 2] {
-    let [a, b, u] = at.across;
-    let center = at.middle + a * at.offset[0] + b * at.offset[1] + u * at.offset[2];
+    let ([a, b, u], [x, y, z]) = (at.across, at.offset);
+    let center = at.middle + a * x + b * y + u * z;
     let order = gizmo_order(at);
     let triad = |translate: bool, frame: [Vec3; 3]| {
         // A turn about the axis itself changes nothing, so it has no ring.
@@ -332,8 +332,8 @@ fn place_triads(at: &Placed, tilt: [f64; 3], plane: bool) -> [crate::gizmo::Tria
         let frame = order.map(|i| frame.get(i).copied().unwrap_or(u));
         crate::gizmo::Triad { center, translate, rotate: !translate, frame, axes: [true; 3], rings }
     };
-    let (sin, cos) = tilt[0].det_sin_cos();
-    let turned = if plane { plane_turned(u, tilt) } else { [a, b * cos + u * sin, u * cos - b * sin] };
+    let [first, ..] = tilt;
+    let turned = plane_turned(u, if plane { tilt } else { [first, 0.0, 0.0] });
     [triad(true, [a, b, u]), triad(false, turned)]
 }
 

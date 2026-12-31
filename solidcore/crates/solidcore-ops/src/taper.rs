@@ -7,8 +7,8 @@
 //! [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
-use solidcore::deform::{deform_brep_naming, rigid_carry, DeformOptions, TaperMap};
-pub use solidcore::deform::{Continuity, Law};
+use solidcore::deform::{deform_brep_naming, rigid_carry, DeformOptions};
+pub use solidcore::deform::{Continuity, Law, TaperMap};
 use solidcore_record::brep::Brep as Record;
 use solidcore_record::brep::Surface as RecordSurface;
 
@@ -88,7 +88,11 @@ pub fn taper_body_with_history(
 }
 
 /// The kernel's map for `options`.
-fn taper_map(options: &TaperOptions) -> Result<TaperMap> {
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a scale across without a direction; the kernel's refusal.
+pub fn taper_map(options: &TaperOptions) -> Result<TaperMap> {
     let map = TaperMap::with_law(
         options.origin,
         options.axis,

@@ -34,22 +34,22 @@ use crate::{
     },
     tool_form::Field,
 };
-use cad_geom::axis_geom::{is_square_to, seen_alike};
-use cad_geom::deform_place::{
-    TurnedPlane, box_along, box_reach, components, faces_round, opposed, place_across, ring_ways, square_across, thinnest_is_second, tilt_along,
-    tilted_axis, ways_across,
-};
+use cad_geom::axis_geom::is_square_to;
 use cad_geom::det::DetMath;
-use cad_geom::slice_map::BendFrame;
-use cad_geom::vector::distance_along;
 use cad_values::{Plane, Vec3};
 use serde_json::{Map, Value, json};
+use solidcraft_engine::doc::unit_direction;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Continuity;
 use solidcraft_engine::{
     Sel,
     doc::{AxisRef, BendAmount, BendNeutral, BendPlaneAt, Feature, FeatureKind, expr::Kind as ValueKind},
 };
+use solidcraft_kernel::services::deform_place::{
+    TurnedPlane, box_along, box_reach, components, faces_round, opposed, place_across, ring_ways, round_axis, seen_alike, square_across,
+    thinnest_is_second, tilt_along, tilted_axis, ways_across,
+};
+use solidcraft_kernel::services::twist::Law;
 
 /// The dialog's `extra` keys for a stored reference the view cannot show as a pick (a line, or an
 /// edge or face that is gone): sent to the command as stored until another is picked.
@@ -304,11 +304,6 @@ pub(crate) fn bounds(app: &SolveApp, bodies: &[String]) -> Option<(Vec3, Vec3)> 
     out
 }
 
-fn unit(v: Vec3) -> Option<Vec3> {
-    let l = v.length();
-    (l > 1e-12 && l.is_finite()).then(|| v * (1.0 / l))
-}
-
 fn vec3(v: Option<&Value>) -> Option<Vec3> {
     let a = v?.as_array()?;
     Some(Vec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?))
@@ -326,7 +321,7 @@ fn axis_line(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>) ->
         Some(sel) => crate::dialogs::axis_of(app, sel)?,
         None => kept_line(extra, KEPT_AXIS)?,
     };
-    Some((o, unit(d)?))
+    Some((o, unit_direction(d)?))
 }
 
 /// Twist and Taper as the view shows them: the axis `(origin, dir)`, the range's start and length
@@ -470,7 +465,7 @@ fn follow_alignment(app: &SolveApp, k: &mut DeformBody, inputs: &[SelInput], ext
     match &k.aligned {
         Some(a) if a.pick == *pick && a.from == u => k.unalign = a.tilts != k.place[3..],
         _ => {
-            let Some(to) = crate::dialogs::axis_of(app, pick).and_then(|(_, dir)| unit(dir)) else { return };
+            let Some(to) = crate::dialogs::axis_of(app, pick).and_then(|(_, dir)| unit_direction(dir)) else { return };
             let tilts = tilt_along(u, to).map(degrees);
             k.place[3..].clone_from_slice(&tilts);
             k.aligned = Some(Aligned { pick: pick.clone(), from: u, tilts });
@@ -766,32 +761,28 @@ fn twist_at(
         None if rate.zero_at.trim().is_empty() => 0.0,
         None => value(app, &rate.zero_at, ValueKind::Unitless)? / 100.0,
     };
-    let law = profile(app, k)?;
-    let there = solidcraft_engine::doc::twist_from_zero(|u| law(u).map(|v| v[0]), zero)?;
+    let law = law(app, k)?;
+    let there = solidcraft_engine::doc::twist_from_zero(|u| law.value(u), zero)?;
     let zero_at = start + zero * length;
     let (turn, ring, aligned) = match aligned {
         Some(by) => {
-            let (end, turn) = solidcraft_engine::doc::twist_whole(|u| law(u).map(|v| v[0]), there, (by.at - start) / length, by.turn)?;
+            let (end, turn) = solidcraft_engine::doc::twist_whole(|u| law.value(u), there, (by.at - start) / length, by.turn)?;
             let ways = [by.side, by.quarter].map(|[x, y, z]| Vec3::new(x, y, z));
             (turn, (start + end * length, by.turn), Some((ways, turn * per / length)))
         }
         None => (angle * length / per, (zero_at, angle), None),
     };
-    let at_ends = (turn * (law(0.0)?[0] - there), turn * (law(1.0)?[0] - there));
+    let at_ends = (turn * (law.value(0.0)? - there), turn * (law.value(1.0)? - there));
     Some(Twist { whole: turn, there, at_ends, ring, aligned, rate: Some((per, zero_at)) })
 }
 
-/// The share of a twist or taper at each place along its range, from 0 to 1, and how fast it changes.
-pub(crate) type Law = Box<dyn Fn(f64) -> Option<[f64; 2]>>;
-
 /// The profile of a twist or taper as its command makes it: the formula's, else the eased ends'.
-pub(crate) fn profile(app: &SolveApp, k: &DeformBody) -> Option<Law> {
+pub(crate) fn law(app: &SolveApp, k: &DeformBody) -> Option<Law> {
     use solidcraft_engine::doc::expr::twist_law::{taper_profile, twist_profile};
     let (vals, _) = app.session.doc.param_values();
     let ends = k.ends.map(|i| CONTINUITY.get(i).copied().unwrap_or(Continuity::G0));
     let formula = Some(k.formula.as_str());
-    let law = if k.op == Op::Twist { twist_profile(&vals, &ends, formula) } else { taper_profile(&vals, &ends, formula) }.ok()?;
-    Some(Box::new(move |u| law.at(u).map(|v| [v[0], v[1]])))
+    if k.op == Op::Twist { twist_profile(&vals, &ends, formula) } else { taper_profile(&vals, &ends, formula) }.ok()
 }
 
 /// Twist's end angle (radians).
@@ -863,7 +854,8 @@ impl BendView {
     /// Where the plane's own point lies along it: off the bend's foot ([`BendPlaneAt::origin`]) where it
     /// is on a straight part, or the bend is round a picked axis.
     pub fn still(&self) -> f64 {
-        distance_along(self.own.into(), self.at.origin.into(), self.at.along.into())
+        let [along] = components(self.own - self.at.origin, [self.at.along]);
+        along
     }
 
     /// The same bend between other ends, `run` measured as the one now is; the angle stays, or by
@@ -919,10 +911,10 @@ fn round_view(
     (axis, plane, b): ((Vec3, Vec3), &TurnedPlane, (Vec3, Vec3)),
 ) -> Option<BendView> {
     let (at, dir) = axis;
-    let mut f = BendFrame::round_axis(axis, (plane.origin, plane.normal))?;
+    let mut f = round_axis(axis, (plane.origin, plane.normal))?;
     // From start to end the way the plane runs, whichever way round the axis was given.
     if opposed(f.along, plane.along) {
-        f = BendFrame::round_axis((at, dir * -1.0), (plane.origin, plane.normal))?;
+        f = round_axis((at, dir * -1.0), (plane.origin, plane.normal))?;
     }
     // At the bodies' middle along the axis, wherever the picked line has its origin.
     let (lo, hi) = box_along(b, f.origin, f.axis);
@@ -971,17 +963,6 @@ pub(crate) fn bend_box(app: &SolveApp, bodies: &[String]) -> Option<(Vec3, Vec3)
     solidcraft_engine::doc::bend_ring_box(&s.doc, &s.model.state(), s.active_component, &names).ok().or_else(|| bounds(app, bodies))
 }
 
-/// The bend the dialog's values or picks make, if they make one.
-pub(crate) fn bend_frame(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: &Map<String, Value>) -> Option<BendFrame> {
-    let at = bend_view(app, k, inputs, extra)?.at;
-    let (towards, radius) = at.axis_at()?;
-    // As far as the bodies go the whole bend has no ends.
-    let near = 1e-9 * (1.0 + at.ends.1 - at.ends.0);
-    let first = if at.run.0 > at.ends.0 + near { at.run.0 } else { f64::NEG_INFINITY };
-    let last = if at.run.1 < at.ends.1 - near { at.run.1 } else { f64::INFINITY };
-    Some(BendFrame { origin: at.origin, along: at.along, towards, axis: at.axis * at.curvature.signum(), radius, run: (first, last) })
-}
-
 /// The picked neutral plane, or the one kept, as a point and its unit normal. A sketch's line gives the
 /// plane through it along `axis`, else the one square to its sketch.
 fn picked_plane(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>, axis: Option<Vec3>) -> Option<(Vec3, Vec3)> {
@@ -1000,7 +981,7 @@ fn picked_plane(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>,
                     app.session.model.state().sketch(sketch)?.plane.normal()
                 }
             };
-            (o, Plane { origin: o, x: across, y: unit(l)? }.normal())
+            (o, Plane { origin: o, x: across, y: unit_direction(l)? }.normal())
         }
         None => {
             let v = extra.get(KEPT_NEUTRAL)?;
@@ -1009,17 +990,17 @@ fn picked_plane(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>,
             (origin, n)
         }
     };
-    Some((c, unit(n)?))
+    Some((c, unit_direction(n)?))
 }
 
 /// The direction of the placed axis, or along Bend's plane: the picked one, else the one carried over, else
 /// the bodies' box's longest side.
 fn ring_dir(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: &Map<String, Value>, b: (Vec3, Vec3)) -> Option<Vec3> {
     if let Some(sel) = direction_pick(k, inputs) {
-        return unit(crate::dialogs::axis_of(app, sel)?.1);
+        return unit_direction(crate::dialogs::axis_of(app, sel)?.1);
     }
     if let Some(d) = extra.get(RING_DIR) {
-        return unit(vec3(Some(d))?);
+        return unit_direction(vec3(Some(d))?);
     }
     Some(match solidcraft_engine::doc::longest_side(b.1 - b.0) {
         "Z" => Vec3::Z,
@@ -1664,9 +1645,9 @@ fn stored_way(app: &SolveApp, f: &Feature, way: &AxisRef) -> Option<(Value, Vec3
     let (mut input, mut extra) = (SelInput::new(DIRECTION, DIRECTION_PICKS, false), Map::new());
     refill_axis(app, f, way, Some(&mut input), &mut extra, RING_DIR);
     match (input.items.first(), extra.remove(RING_DIR)) {
-        (Some(sel), _) => Some((followed_axis(app, sel).ok()?, unit(crate::dialogs::axis_of(app, sel)?.1)?)),
+        (Some(sel), _) => Some((followed_axis(app, sel).ok()?, unit_direction(crate::dialogs::axis_of(app, sel)?.1)?)),
         (None, Some(kept)) => {
-            let way = unit(vec3(kept.get("dir"))?)?;
+            let way = unit_direction(vec3(kept.get("dir"))?)?;
             Some((kept, way))
         }
         (None, None) => None,
@@ -1811,8 +1792,8 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
     if let FeatureKind::TwistBody { range: Some(range), .. } | FeatureKind::TaperBody { range: Some(range), .. } = &f.kind
         && let Some(p) = &range.placement
     {
-        let (length, angle) = (|e| shown_expr(e, ValueKind::Length), |e| shown_expr(e, ValueKind::Angle));
-        k.place = [length(&p.offset_1), length(&p.offset_2), length(&p.offset_3), angle(&p.tilt_1), angle(&p.tilt_2), UNPLACED[5].into()];
+        let (mm, angle) = (|e| shown_expr(e, ValueKind::Length), |e| shown_expr(e, ValueKind::Angle));
+        k.place = [mm(&p.offset_1), mm(&p.offset_2), mm(&p.offset_3), angle(&p.tilt_1), angle(&p.tilt_2), UNPLACED[5].into()];
     }
     match &f.kind {
         FeatureKind::TwistBody { angle, tolerance, continuity, formula, .. } => {
@@ -1849,13 +1830,13 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
                 [k.start, k.end] = [&range.start, &range.end].map(|e| shown_expr(e, ValueKind::Length));
             }
             if let Some(p) = placed {
-                let (length, angle) = (|e| shown_expr(e, ValueKind::Length), |e| shown_expr(e, ValueKind::Angle));
-                k.place = [length(&p.offset_1), length(&p.offset_2), length(&p.offset_3), angle(&p.tilt_1), angle(&p.tilt_2), angle(&p.tilt_3)];
+                let (mm, angle) = (|e| shown_expr(e, ValueKind::Length), |e| shown_expr(e, ValueKind::Angle));
+                k.place = [mm(&p.offset_1), mm(&p.offset_2), mm(&p.offset_3), angle(&p.tilt_1), angle(&p.tilt_2), angle(&p.tilt_3)];
                 k.facing = Some(p.faces_second);
                 k.by_radius = matches!(p.amount, BendAmount::Radius { .. });
                 match &p.amount {
                     BendAmount::Angle { angle: e } => k.bend = angle(e),
-                    BendAmount::Radius { radius } => k.radius = length(radius),
+                    BendAmount::Radius { radius } => k.radius = mm(radius),
                     BendAmount::Axis { axis } => {
                         inputs.push(SelInput::new(BEND_AXIS, DIRECTION_PICKS, false).follows_control());
                         refill_axis(app, f, axis, inputs.last_mut(), &mut extra, KEPT_AXIS);
@@ -1894,7 +1875,7 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
 /// Whether a bend stored by its axis and neutral plane alone starts at the end the dialog, whose plane runs
 /// `along`, calls the last: the way round its axis said which.
 fn stored_backwards(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>, along: Vec3) -> bool {
-    let frame = axis_line(app, inputs, extra).and_then(|axis| BendFrame::round_axis(axis, picked_plane(app, inputs, extra, Some(axis.1))?));
+    let frame = axis_line(app, inputs, extra).and_then(|axis| round_axis(axis, picked_plane(app, inputs, extra, Some(axis.1))?));
     frame.is_some_and(|f| opposed(f.along, along))
 }
 

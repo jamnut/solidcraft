@@ -587,6 +587,21 @@ impl TwistMap {
         self.basis.map(|row| row.get(c).copied().unwrap_or(0.0))
     }
 
+    /// The directions the map works in: two across the axis and the axis.
+    pub(super) fn frame(&self) -> [[f64; 3]; 3] {
+        [0, 1, 2].map(|c| self.col(c))
+    }
+
+    /// The point the axis is measured from.
+    pub(super) const fn origin(&self) -> [f64; 3] {
+        self.origin
+    }
+
+    /// The angle and its rate along the axis over `z`, the law carried on past its ends.
+    pub(super) fn angle_near(&self, z: Ivl) -> Option<[Ivl; 2]> {
+        self.theta_jet(z).map(|[t, t1, ..]| [t, t1])
+    }
+
     /// The local coordinates `(x, y, z)` of `p`.
     #[must_use]
     pub fn local(&self, p: [f64; 3]) -> [f64; 3] {

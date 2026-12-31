@@ -4,14 +4,12 @@
 
 use super::*;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
-use cad_geom::{
-    axis_geom::span_along_axis,
-    deform_place::{
-        TurnedPlane, box_along, opposed, picked_plane, ring_ways, square_across, tilted_axis, turn_to_xy, turned_plane, way_in_plane, ways_across,
-    },
-    slice_map::bend_along,
-};
+use cad_geom::axis_geom::span_along_axis;
 use cad_values::Seg2;
+use solidcraft_kernel::services::deform_place::{
+    TurnedPlane, bend_along, box_along, opposed, picked_plane, ring_ways, square_across, tilted_axis, turn_to_xy, turned_plane, way_in_plane,
+    ways_across,
+};
 
 /// Qualify the portable result, which can differ from the native body checked
 /// before export. A bad edge lift must leave the source and timeline intact.

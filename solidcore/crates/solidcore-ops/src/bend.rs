@@ -7,8 +7,8 @@
 //! contract via [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
-use solidcore::deform::{bend_brep_naming, rigid_carry, BendMap, DeformOptions};
-pub use solidcore::deform::{Limit, Neutral};
+use solidcore::deform::{bend_brep_naming, rigid_carry, DeformOptions};
+pub use solidcore::deform::{BendMap, Limit, Neutral};
 use solidcore_record::brep::Brep as Record;
 use solidcore_record::brep::Surface as RecordSurface;
 
@@ -65,6 +65,17 @@ impl BendOptions {
     }
 }
 
+/// The bend `options` say.
+///
+/// # Errors
+///
+/// The kernel's refusal of them.
+pub fn bend_map(options: &BendOptions) -> Result<BendMap> {
+    BendMap::new(options.origin, options.normal, options.axis, options.radius)
+        .and_then(|m| m.limited(&options.limits))
+        .map_err(status)
+}
+
 /// `target` (a solid or sheet B-rep record) bent as `options` say.
 ///
 /// [`Contract::Proved`] proves a closed target a valid solid facing out, and its result so too;
@@ -94,9 +105,7 @@ pub fn bend_body_with_history(
     if !(options.tolerance.is_finite() && options.tolerance > 0.0) {
         return Err(Error::Argument);
     }
-    let map = BendMap::new(options.origin, options.normal, options.axis, options.radius)
-        .and_then(|m| m.limited(&options.limits))
-        .map_err(status)?;
+    let map = bend_map(options)?;
     let tools = end_tools(target, &map)?;
     let deform_opts = DeformOptions {
         tolerance: options.tolerance,
@@ -146,9 +155,7 @@ pub fn bend_carry(
     anchor: [f64; 3],
     normal: Option<[f64; 3]>,
 ) -> Result<[[f64; 4]; 4]> {
-    let map = BendMap::new(options.origin, options.normal, options.axis, options.radius)
-        .and_then(|m| m.limited(&options.limits))
-        .map_err(status)?;
+    let map = bend_map(options)?;
     crate::session::run("bend::carry", |k| {
         rigid_carry(
             &map,

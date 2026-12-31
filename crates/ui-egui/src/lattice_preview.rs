@@ -5,8 +5,8 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use cad_geom::lattice_mesh::{CutMesh, cut_mesh};
 use solidcraft_engine::geom::{Aabb3, Mesh, prelude::*};
+use solidcraft_kernel::services::deform_draw::{Cut, place, shape, way};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -17,15 +17,15 @@ use crate::preview::{Built, Colors};
 /// The longest triangle side, as a share of the bodies' diagonal.
 const FINE: f64 = 1.0 / 48.0;
 
-struct Cut {
+struct Kept {
     grid: Arc<Grid>,
     revision: u64,
-    mesh: CutMesh,
+    mesh: Cut,
     bodies: Vec<String>,
 }
 
 thread_local! {
-    static CUT: RefCell<Option<Cut>> = const { RefCell::new(None) };
+    static CUT: RefCell<Option<Kept>> = const { RefCell::new(None) };
     static FOLDS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -34,12 +34,12 @@ pub(crate) fn folds() -> bool {
     FOLDS.with(Cell::get)
 }
 
-fn cut(app: &SolveApp, grid: Arc<Grid>, bodies: Vec<String>) -> Option<Cut> {
+fn cut(app: &SolveApp, grid: Arc<Grid>, bodies: Vec<String>) -> Option<Kept> {
     let h = ((grid.around.1 - grid.around.0).length() * FINE).max(1e-6);
     let state = app.session.model.state();
     let meshes = bodies.iter().map(|name| Some(state.body(name)?.mesh())).collect::<Option<Vec<Arc<Mesh>>>>()?;
-    let mesh = cut_mesh(meshes.iter().map(AsRef::as_ref), h, |a, x| grid.map.basis(a, x));
-    Some(Cut { grid, revision: app.session.revision, mesh, bodies })
+    let mesh = grid.map.cut(meshes.iter().map(|m| shape(m)), h);
+    Some(Kept { grid, revision: app.session.revision, mesh, bodies })
 }
 
 /// The open Curve/Lattice Deform dialog's bodies as its points move them; `None` for another dialog or while
@@ -55,23 +55,23 @@ pub(crate) fn compute(app: &SolveApp, colors: Colors) -> Option<Built> {
             *kept = cut(app, grid, bodies);
         }
         let c = kept.as_ref()?;
-        let by = crate::lattice_curves::displacements(k, &c.grid, &crate::lattice_curves::shape(app, k, &c.grid));
-        let at = c.mesh.moved(k.counts, &by);
+        let bent = crate::lattice_curves::bent(k, &c.grid, &crate::lattice_curves::shape(app, k, &c.grid));
+        let at = bent.moved(&c.mesh);
         let mut scene = GpuScene::default();
         let (fill, edge) = (scene.color(colors.body), scene.color(colors.edge));
         let red = solidcraft_theme::Tokens::get().error;
         let red = scene.color([red.r(), red.g(), red.b(), 255]);
         let mut bounds = Aabb3::EMPTY;
-        at.iter().for_each(|(p, _, _)| bounds.add(*p));
+        at.iter().for_each(|c| bounds.add(place(c.point)));
         let mut folds = false;
         for ends in c.mesh.triangles(&at) {
-            let bad = ends.iter().any(|e| e.2);
+            let bad = ends.iter().any(|e| e.folded);
             folds |= bad;
-            for (p, n, _) in ends {
-                scene.tri(p.to_f32(), n.to_f32(), if bad { red } else { fill });
+            for e in ends {
+                scene.tri(place(e.point).to_f32(), way(e.normal).to_f32(), if bad { red } else { fill });
             }
         }
-        for [a, b] in c.mesh.lines(&at) {
+        for [a, b] in c.mesh.lines(&at).map(|l| l.map(place)) {
             scene.line(a.to_f32(), b.to_f32(), edge, 1.3, false);
         }
         FOLDS.with(|f| f.set(folds));

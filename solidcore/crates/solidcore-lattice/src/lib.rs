@@ -45,6 +45,7 @@ use solidcore::topology::Brep;
 
 const OP: &str = "lattice_deform";
 
+pub mod draw;
 pub mod guides;
 
 // ---------------------------------------------------------------------------------------------
@@ -532,6 +533,30 @@ impl LatticeMap {
 
     fn idx(&self, i: usize, j: usize, k: usize) -> usize {
         (i * self.axes[1].count + j) * self.axes[2].count + k
+    }
+
+    /// The lattice over the same box with its points displaced by `by` from rest, in the order
+    /// [`LatticeMap::rest_point`] counts them (the last axis's points next to each other); `None`
+    /// for another number of them.
+    #[must_use]
+    pub fn displaced(&self, by: &[[f64; 3]]) -> Option<Self> {
+        (by.len() == self.disp.len()).then(|| Self {
+            axes: self.axes.clone(),
+            disp: by.to_vec(),
+            nets3: std::sync::OnceLock::new(),
+            version: next_version(),
+        })
+    }
+
+    /// The displacements of the points `(i, j, k)`, `(i, j, k + 1)` and on to the last along the
+    /// third axis.
+    fn row(&self, i: usize, j: usize, k: usize) -> &[[f64; 3]] {
+        let [nx, ny, nz] = self.count();
+        if i >= nx || j >= ny || k >= nz {
+            return &[];
+        }
+        let from = self.idx(i, j, k);
+        self.disp.get(from..from + (nz - k)).unwrap_or_default()
     }
 
     /// Rest (undeformed) position of control point `(i, j, k)`.

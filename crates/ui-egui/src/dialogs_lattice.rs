@@ -660,14 +660,17 @@ pub fn for_feature(_: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, Ma
     let counts = counts.map(|n| n as usize);
     let mut k = LatticeBody { auto: false, click: 0, tolerance: shown_expr(tolerance, ValueKind::Length), ..LatticeBody::default() };
     let mut all = vec![[0.0; 3]; counts.iter().product()];
-    for LatticeMove { at, by } in moves {
+    let [_, ny, nz] = counts;
+    let index = |at: &[u32; 3]| {
         let [i, j, l] = at.map(|n| n as usize);
-        if let Some(m) = all.get_mut((i * counts[1] + j) * counts[2] + l) {
+        (i * ny + j) * nz + l
+    };
+    for LatticeMove { at, by } in moves {
+        if let Some(m) = all.get_mut(index(at)) {
             *m = *by;
         }
     }
     k.set_counts(counts, all);
-    let index = |at: &[u32; 3]| (at[0] as usize * counts[1] + at[1] as usize) * counts[2] + at[2] as usize;
     k.saved =
         selections.iter().map(|LatticeSelection { name, points }| Saved { name: name.clone(), points: points.iter().map(index).collect() }).collect();
     k.curves = lattice_curves::from_doc(curves);
