@@ -18,6 +18,7 @@
 pub mod bend_map;
 pub mod brep;
 pub mod carry;
+pub mod draw;
 pub mod law;
 pub(crate) mod smooth;
 mod straight;

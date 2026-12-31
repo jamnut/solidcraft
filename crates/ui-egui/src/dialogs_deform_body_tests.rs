@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::services::bend::BendMap;
+use solidcraft_kernel::services::deform_draw::{Drawn, place, shape, way};
+use solidcraft_kernel::services::deform_place::bend_along;
 
 /// A 20 × 20 × 40 box from z 0 to 40, named `Bar`, centred on the Z axis.
 fn bar() -> Harness {
@@ -215,7 +218,7 @@ fn a_tapers_scale_unlinks_and_fits_what_is_picked() {
     // The preview is the kernel's solid, and it reopens as it was.
     let d = h.app.dialog.take().unwrap();
     let Kind::DeformBody(k) = &d.kind else { panic!("deform dialog") };
-    let map = crate::deform_preview::axis_map(&h.app, k, &d.inputs, &d.extra).expect("a map");
+    let map = crate::deform_preview::drawn(&h.app, k, &d.inputs, &d.extra).expect("a map");
     fast_matches_kernel(&mut h, &d, &map, 2e-3);
     dialogs::run_dialog(&mut h.app, &d).expect("the taper runs");
     let id = h.app.session.doc.features.last().unwrap().id;
@@ -293,7 +296,7 @@ fn a_tapers_picked_ends_match_the_kernel_either_way_round() {
             d.inputs.iter_mut().find(|i| i.label == label).unwrap().items = vec![Sel::Plane { name: name.into(), feature: None }];
         }
         let Kind::DeformBody(k) = &d.kind else { panic!("deform dialog") };
-        let map = crate::deform_preview::axis_map(&h.app, k, &d.inputs, &d.extra).expect("a map");
+        let map = crate::deform_preview::drawn(&h.app, k, &d.inputs, &d.extra).expect("a map");
         fast_matches_kernel(&mut h, &d, &map, 2e-3);
     }
 }
@@ -410,15 +413,23 @@ fn bend(d: &mut Dialog) -> &mut crate::dialogs_deform_body::DeformBody {
     k
 }
 
-fn frame_of(h: &Harness, d: &Dialog) -> cad_geom::slice_map::BendFrame {
+fn frame_of(h: &Harness, d: &Dialog) -> BendMap {
     let Kind::DeformBody(k) = &d.kind else { panic!("deform dialog") };
-    crate::dialogs_deform_body::bend_frame(&h.app, k, &d.inputs, &d.extra).expect("a bend")
+    crate::deform_preview::bend(&h.app, k, &d.inputs, &d.extra).expect("a bend")
+}
+
+/// The neutral plane's point that stays put, the way towards the axis and the way along the part.
+fn plane_of(m: &BendMap) -> [cad_values::Vec3; 3] {
+    let (normal, axis) = (m.normal().into(), m.axis().into());
+    [m.origin().into(), normal, bend_along(normal, axis)]
 }
 
 /// The same bend: the same axis line, neutral plane and side.
-fn same_bend(a: &cad_geom::slice_map::BendFrame, b: &cad_geom::slice_map::BendFrame) -> bool {
+fn same_bend(a: &BendMap, b: &BendMap) -> bool {
     let near = |v: cad_values::Vec3| v.length() < 1e-5;
-    near(a.towards - b.towards) && near(a.axis.cross(b.axis)) && (a.radius - b.radius).abs() < 1e-5 && near((a.origin - b.origin).cross(a.axis))
+    let ([o, n, _], [o2, n2, _]) = (plane_of(a), plane_of(b));
+    let [d, d2] = [a, b].map(|m| cad_values::Vec3::from(m.axis()));
+    near(n - n2) && near(d.cross(d2)) && (a.radius() - b.radius()).abs() < 1e-5 && near((o - o2).cross(d))
 }
 
 /// Interactive Bend: bent a little to begin with, along the bar's longest side (Z) through its middle and
@@ -441,8 +452,8 @@ fn bend_runs_on_its_plane_and_follows_the_body() {
     // Turned a quarter about Z the plane faces +Y.
     let f = frame_of(&h, &d);
     let radius = 40.0 / 60f64.to_radians();
-    assert!((f.origin - cad_values::Vec3::new(0.0, 4.0, 25.0)).length() < 1e-9 && (f.radius - radius).abs() < 1e-9, "{f:?}");
-    assert!((f.towards - cad_values::Vec3::Y).length() < 1e-9, "{f:?}");
+    assert!((plane_of(&f)[0] - cad_values::Vec3::new(0.0, 4.0, 25.0)).length() < 1e-9 && (f.radius() - radius).abs() < 1e-9, "{f:?}");
+    assert!((plane_of(&f)[1] - cad_values::Vec3::Y).length() < 1e-9, "{f:?}");
     dialogs::run_dialog(&mut h.app, &d).expect("bend runs");
     let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::BendBody { .. })).unwrap().id;
     let old = h.app.session.doc.features[0].id;
@@ -489,10 +500,10 @@ fn a_bend_saved_with_a_ring_opens_as_a_plane() {
             let radians = turn.trim_end_matches(" deg").parse::<f64>().unwrap().to_radians();
             let ring = solidcraft_engine::doc::bend_ring(b, u, 5.0, 60.0, 4.0, radians).unwrap();
             assert!(
-                (frame.origin - ring.neutral).length() < 1e-5 && (frame.towards - ring.towards).length() < 1e-5,
+                (plane_of(&frame)[0] - ring.neutral).length() < 1e-5 && (plane_of(&frame)[1] - ring.towards).length() < 1e-5,
                 "{along} {turn}: {frame:?} {ring:?}"
             );
-            assert!((frame.radius - 56.0).abs() < 1e-5, "{along} {turn}: {frame:?}");
+            assert!((frame.radius() - 56.0).abs() < 1e-5, "{along} {turn}: {frame:?}");
         }
     }
 }
@@ -508,7 +519,7 @@ fn a_bend_takes_its_picks_and_reopens_on_them() {
     pick(&mut d, "Axis", axis("Pin"));
     pick(&mut d, "Neutral plane", plane("YZ"));
     let f = frame_of(&h, &d);
-    assert!((f.radius - 50.0).abs() < 1e-9 && (f.origin - cad_values::Vec3::new(0.0, 0.0, 20.0)).length() < 1e-9, "{f:?}");
+    assert!((f.radius() - 50.0).abs() < 1e-9 && (plane_of(&f)[0] - cad_values::Vec3::new(0.0, 0.0, 20.0)).length() < 1e-9, "{f:?}");
     let p = params(&h, &d);
     assert_eq!((&p["axis"], &p["neutral"], p.get("plane"), p.get("range")), (&json!("Pin"), &json!("YZ"), None, None));
     dialogs::run_dialog(&mut h.app, &d).expect("bend runs");
@@ -592,14 +603,11 @@ fn a_bend_is_placed_or_goes_by_reference_geometry() {
         let d = h.app.dialog.take().unwrap();
         let shown = frame_of(&h, &d);
         // From start to end along the bar, though the pin runs the way that would turn that round.
-        assert!(shown.along.x > 0.9, "{mix}: {shown:?}");
+        assert!(plane_of(&shown)[2].x > 0.9, "{mix}: {shown:?}");
         dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{mix}: {e}"));
         // The feature's body lies where the view showed it.
         let ends = |v: &dyn Fn(cad_values::Vec3) -> cad_values::Vec3| [0.0, 80.0].map(|x| v(cad_values::Vec3::new(x, 0.0, 4.0)));
-        let map = |p| {
-            use cad_geom::slice_map::SliceMap as _;
-            shown.point(shown.local(p))
-        };
+        let map = |p: cad_values::Vec3| place(shown.drawn().point(<[f64; 3]>::from(p).into()));
         let mesh = h.app.session.model.state().body("Bar").unwrap().mesh();
         for corner in ends(&map) {
             let gap = mesh.positions.iter().map(|q| (*q - corner).length()).fold(f64::INFINITY, f64::min);
@@ -703,14 +711,14 @@ fn a_sketch_on_a_face_survives_a_twist_over_part_of_the_body() {
 
 /// Runs the dialog and checks that `map` puts the bar's display mesh where the kernel puts the solid:
 /// the same box, within the share `flats` of the same volume, and every normal facing out.
-fn fast_matches_kernel(h: &mut Harness, d: &Dialog, map: &impl cad_geom::slice_map::SliceMap, flats: f64) {
+fn fast_matches_kernel(h: &mut Harness, d: &Dialog, map: &Drawn, flats: f64) {
     use cad_values::Vec3;
     let mesh = h.app.session.model.state().body("Bar").unwrap().mesh();
     let (mut lo, mut hi, mut volume, mut turned) = (Vec3::new(1e9, 1e9, 1e9), Vec3::new(-1e9, -1e9, -1e9), 0.0, 0);
-    cad_geom::slice_map::deform_mesh(
-        map,
-        &mesh,
+    map.draw(
+        &shape(&mesh),
         |t| {
+            let t = t.map(|(p, n)| (place(p), way(n)));
             let [a, b, c] = t.map(|(p, _)| p);
             volume += a.dot(b.cross(c)) / 6.0;
             let flat = (b - a).cross(c - a);
@@ -753,7 +761,7 @@ fn the_fast_bend_preview_matches_the_kernel() {
         [k.start, k.end] = insets.map(Into::into);
         let frame = frame_of(&h, &d);
         // The flats between the slices lie outside the hollow side: up to 0.25 % here.
-        fast_matches_kernel(&mut h, &d, &frame, 4e-3);
+        fast_matches_kernel(&mut h, &d, &frame.drawn(), 4e-3);
     }
 }
 
@@ -784,7 +792,7 @@ fn the_fast_twist_and_taper_previews_match_the_kernel() {
             (rate.per, rate.per_set) = ("40 mm".into(), true);
         }
         let Kind::DeformBody(k) = &d.kind else { panic!("deform dialog") };
-        let map = crate::deform_preview::axis_map(&h.app, k, &d.inputs, &d.extra).unwrap_or_else(|| panic!("{command} {amount}"));
+        let map = crate::deform_preview::drawn(&h.app, k, &d.inputs, &d.extra).unwrap_or_else(|| panic!("{command} {amount}"));
         // The flats between a twist's slices lie outside the hollow sides: 0.3 % here at 70°,
         // half that with slices half as thick.
         fast_matches_kernel(
@@ -1213,9 +1221,9 @@ fn a_bends_start_and_end_are_dragged() {
 /// near the ones before, also past a quarter turn about the second.
 #[test]
 fn a_ring_turns_the_plane_about_its_own_direction() {
-    use cad_geom::deform_place::plane_turned;
     use cad_geom::det::DetMath as _;
     use solidcraft_engine::geom::prelude::*;
+    use solidcraft_kernel::services::deform_place::plane_turned;
     let u = cad_values::Vec3::X;
     for from in [[0.0; 3], [0.3, -0.4, 0.5], [0.2, std::f64::consts::FRAC_PI_2, 0.1], [1.0, 1.2, -2.0]] {
         for axis in 0..3 {
@@ -1279,7 +1287,7 @@ fn align_to_turns_the_neutral_plane() {
         h.frames(3);
     };
     let place = |h: &mut Harness| bend(h.app.dialog.as_mut().unwrap()).place.clone();
-    let along = |h: &Harness| frame_of(h, h.app.dialog.as_ref().unwrap()).along;
+    let along = |h: &Harness| plane_of(&frame_of(h, h.app.dialog.as_ref().unwrap()))[2];
     // Along X the three directions are Y, Z and X.
     align(&mut h, Some("Plan"));
     assert_eq!(place(&mut h), ["1 mm", "2 mm", "3 mm", "0 deg", "36.87 deg", "0 deg"]);

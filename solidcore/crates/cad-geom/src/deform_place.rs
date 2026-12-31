@@ -291,9 +291,62 @@ pub fn thinnest_is_second(size: Vec3, u: Vec3) -> bool {
     }
 }
 
+/// The way a bend runs along the part: square to the neutral plane's normal and the bend axis.
+#[must_use]
+pub fn bend_along(normal: Vec3, axis: Vec3) -> Vec3 {
+    normal.cross(axis)
+}
+
+/// A neutral plane as it bends round an axis ([`round_axis`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Foot {
+    /// The point of the plane nearest the axis's point: it stays put.
+    pub origin: Vec3,
+    /// Along the part, unit.
+    pub along: Vec3,
+    /// Towards the axis, unit.
+    pub towards: Vec3,
+    /// Along the axis, unit.
+    pub axis: Vec3,
+    /// The axis's distance from the plane.
+    pub radius: f64,
+}
+
+/// The bend round the axis through `o` along the unit `d` that keeps lengths on the plane through
+/// `c` with the unit normal `n`. `None` where the axis is not parallel to the plane or lies in it.
+/// It takes a slightly slanted axis that the kernel's bend refuses, to have something to show while
+/// one is picked.
+#[must_use]
+pub fn round_axis((o, d): (Vec3, Vec3), (c, n): (Vec3, Vec3)) -> Option<Foot> {
+    let far = (o - c).dot(n);
+    if d.dot(n).abs() > 1e-6 || far.abs() < 1e-6 {
+        return None;
+    }
+    let towards = if far < 0.0 { n * -1.0 } else { n };
+    Some(Foot {
+        origin: o - towards * far.abs(),
+        along: bend_along(towards, d),
+        towards,
+        axis: d,
+        radius: far.abs(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round an axis along Y at height 10 over the plane z = 0; one in the plane, or across it,
+    /// bends nothing.
+    #[test]
+    fn a_plane_bends_round_its_axis() {
+        let axis = (Vec3::new(0.0, 0.0, 10.0), Vec3::Y);
+        let f = round_axis(axis, (Vec3::ZERO, Vec3::Z)).unwrap();
+        assert_eq!((f.origin, f.towards, f.radius), (Vec3::ZERO, Vec3::Z, 10.0));
+        assert!((f.along.cross(f.towards) - f.axis).length() < 1e-12);
+        assert!(round_axis((Vec3::ZERO, Vec3::Y), (Vec3::ZERO, Vec3::Z)).is_none());
+        assert!(round_axis(axis, (Vec3::ZERO, Vec3::Y)).is_none());
+    }
 
     fn near(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-12

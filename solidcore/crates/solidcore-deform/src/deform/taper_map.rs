@@ -373,6 +373,21 @@ impl TaperMap {
         self.basis.map(|row| row.get(c).copied().unwrap_or(0.0))
     }
 
+    /// The directions the map works in: two across the axis and the axis.
+    pub(super) fn frame(&self) -> [[f64; 3]; 3] {
+        [0, 1, 2].map(|c| self.col(c))
+    }
+
+    /// The point the axis is measured from.
+    pub(super) const fn origin(&self) -> [f64; 3] {
+        self.origin
+    }
+
+    /// Each way's scale and its rate along the axis over `z`, the law carried on past its ends.
+    pub(super) fn scales_near(&self, z: Ivl) -> Option<[[Ivl; 2]; 2]> {
+        self.scale_jets(z).map(|w| w.map(|[s, s1, ..]| [s, s1]))
+    }
+
     /// The local coordinates `(x, y, z)` of `p`.
     #[must_use]
     pub fn local(&self, p: [f64; 3]) -> [f64; 3] {

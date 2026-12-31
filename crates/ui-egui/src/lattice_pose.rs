@@ -50,14 +50,14 @@ fn round(v: f64, by: f64) -> f64 {
     (v * by).round() / by
 }
 
-/// The file's text. `length` gives a curve's length.
-fn write(k: &LatticeBody, length: impl Fn(usize) -> f64) -> Result<String, String> {
+/// The file's text. `long` gives a curve's length.
+fn write(k: &LatticeBody, long: impl Fn(usize) -> f64) -> Result<String, String> {
     let curves = k
         .curves
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let share = |p: &LatticePivot| LatticePivot { hinge: p.hinge.map(|w| round(w / length(i).max(1e-9), 1e6)), ..p.clone() };
+            let share = |p: &LatticePivot| LatticePivot { hinge: p.hinge.map(|w| round(w / long(i).max(1e-9), 1e6)), ..p.clone() };
             Saved { name: c.name.clone(), pivots: c.pivots.iter().map(share).collect() }
         })
         .collect();
@@ -88,7 +88,7 @@ fn read(text: &str) -> Result<Vec<Saved>, String> {
 
 /// Gives each curve the pivots saved under its name. Returns how many took some, and the names in
 /// the file that no curve has.
-fn put(k: &mut LatticeBody, saved: Vec<Saved>, length: impl Fn(usize) -> f64) -> (usize, Vec<String>) {
+fn put(k: &mut LatticeBody, saved: Vec<Saved>, long: impl Fn(usize) -> f64) -> (usize, Vec<String>) {
     let mut missing: Vec<String> = Vec::new();
     let mut set = std::collections::BTreeSet::new();
     for s in saved {
@@ -97,7 +97,7 @@ fn put(k: &mut LatticeBody, saved: Vec<Saved>, length: impl Fn(usize) -> f64) ->
             continue;
         };
         if set.insert(i) {
-            let width = |p: LatticePivot| LatticePivot { hinge: p.hinge.map(|w| round(w * length(i), 100.0).max(0.01)), ..p };
+            let width = |p: LatticePivot| LatticePivot { hinge: p.hinge.map(|w| round(w * long(i), 100.0).max(0.01)), ..p };
             k.curves[i].pivots = s.pivots.into_iter().map(width).collect();
         }
     }

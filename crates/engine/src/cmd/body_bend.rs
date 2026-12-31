@@ -142,8 +142,8 @@ fn plane_param(s: &Session, plane: &Value, bodies: &[BodyName], round: Option<Ax
         |axis: &AxisRef| solidcraft_doc::bend_direction(&s.doc, &s.model.state(), s.active_component, axis).map_err(|e| bad(cmd, e.to_string()));
     let dir = direction(&axis)?;
     let faces_second = match (given("facing").map(Value::as_str), &round) {
-        (None, None) => cad_geom::deform_place::thinnest_is_second(size, dir),
-        (None, Some(round)) => cad_geom::deform_place::faces_round(size, dir, direction(round)?, None),
+        (None, None) => solidcraft_kernel::services::deform_place::thinnest_is_second(size, dir),
+        (None, Some(round)) => solidcraft_kernel::services::deform_place::faces_round(size, dir, direction(round)?, None),
         (Some(Some("first")), _) => false,
         (Some(Some("second")), _) => true,
         (Some(_), _) => return Err(bad(cmd, "`plane.facing` must be first or second")),

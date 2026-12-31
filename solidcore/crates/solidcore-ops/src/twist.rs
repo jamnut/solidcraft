@@ -7,10 +7,10 @@
 //! [`crate::body::finish_under`] and converts the result back to a
 //! [`solidcore_record::brep::Brep`]; all geometric computation lives in `solidcore`.
 
-use solidcore::deform::twist_map::{align, box_cover, station};
-pub use solidcore::deform::twist_map::{widest_across, Aligned};
-use solidcore::deform::{deform_brep_naming, rigid_carry, DeformOptions, TwistMap};
-pub use solidcore::deform::{Continuity, Law, Limit};
+use solidcore::deform::twist_map::{align, station};
+pub use solidcore::deform::twist_map::{box_cover, widest_across, Aligned};
+use solidcore::deform::{deform_brep_naming, rigid_carry, DeformOptions};
+pub use solidcore::deform::{Continuity, Law, Limit, TwistMap};
 use solidcore_record::brep::Brep as Record;
 use solidcore_record::brep::Surface as RecordSurface;
 
@@ -100,8 +100,12 @@ pub fn twist_body_with_history(
 /// The twist `options` say. A steady twist with a side unlimited runs on to `cover` there
 /// (the stretch of the axis, from `options.origin`, the deformed material spans), padded so
 /// its end planes stay clear of that material.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for limits or an uneven law where none may be; the kernel's refusal.
 #[allow(clippy::float_arithmetic)] // a pad past the material: how far it goes decides nothing
-fn twist_map(options: &TwistOptions, cover: [f64; 2]) -> Result<TwistMap> {
+pub fn twist_map(options: &TwistOptions, cover: [f64; 2]) -> Result<TwistMap> {
     let Some(zero) = &options.zero else {
         if !options.limits.is_empty() {
             return Err(Error::Argument);

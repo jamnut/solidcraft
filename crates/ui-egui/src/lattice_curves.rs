@@ -10,7 +10,7 @@ use cad_values::Vec3;
 use egui::{Pos2, Rect, Sense, Stroke, Vec2, vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{LatticeCurve, LatticePivot, SketchId};
-use solidcraft_kernel::services::lattice::{Guides, lattice_guides};
+use solidcraft_kernel::services::lattice::{Guides, LatticeMap, lattice_guides};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -171,14 +171,6 @@ pub(crate) struct Shape {
     pub base: Vec<Vec3>,
 }
 
-fn vec3(p: [f64; 3]) -> Vec3 {
-    Vec3::new(p[0], p[1], p[2])
-}
-
-fn xyz(p: Vec3) -> [f64; 3] {
-    [p.x, p.y, p.z]
-}
-
 type Kept = (Arc<Grid>, u64, Vec<Curve>, Arc<Shape>);
 
 thread_local! {
@@ -199,7 +191,7 @@ pub(crate) fn shape(app: &SolveApp, k: &LatticeBody, g: &Arc<Grid>) -> Arc<Shape
             Ok(guides) => {
                 made.guides = lattice_guides(&options(g.around, g.counts, &[], guides)).ok();
                 if let Some(guides) = made.guides.as_ref().filter(|g| g.bends()) {
-                    made.base = g.rest.iter().map(|p| vec3(guides.carry(xyz(*p)))).collect();
+                    made.base = g.rest.iter().map(|p| Vec3::from(guides.carry(<[f64; 3]>::from(*p)))).collect();
                 }
             }
             Err(e) => made.error = Some(e.to_string()),
@@ -210,31 +202,22 @@ pub(crate) fn shape(app: &SolveApp, k: &LatticeBody, g: &Arc<Grid>) -> Arc<Shape
     made
 }
 
-/// How far each of the lattice's points is from where it rests, by the curves and its own move.
-pub(crate) fn displacements(k: &LatticeBody, g: &Grid, s: &Shape) -> Vec<[f64; 3]> {
-    s.base.iter().zip(&g.rest).zip(&k.moves).map(|((b, r), m)| xyz(*b - *r + vec3(*m))).collect()
+/// The lattice with each of its points moved by the curves and by its own move; at rest while they do
+/// not fit it.
+pub(crate) fn bent(k: &LatticeBody, g: &Grid, s: &Shape) -> LatticeMap {
+    let by: Vec<_> = s.base.iter().zip(&g.rest).zip(&k.moves).map(|((b, r), m)| <[f64; 3]>::from(*b - *r + Vec3::from(*m))).collect();
+    g.map.displaced(&by).unwrap_or_else(|| g.map.clone())
 }
 
-/// Where a place at rest goes: with the lattice, as the bodies do, or beyond it with the curves.
-fn moved(g: &Grid, s: &Shape, by: &[[f64; 3]], p: Vec3) -> Vec3 {
+/// Where a place at rest goes: with the lattice as it is `bent`, as the bodies do, or beyond it with the
+/// curves.
+fn moved(g: &Grid, s: &Shape, bent: &LatticeMap, p: Vec3) -> Vec3 {
     let (lo, hi) = (g.rest[0], g.rest[g.rest.len() - 1]);
-    let (a, b, c) = (xyz(p), xyz(lo), xyz(hi));
+    let (a, b, c) = (<[f64; 3]>::from(p), <[f64; 3]>::from(lo), <[f64; 3]>::from(hi));
     if (0..3).any(|i| a[i] < b[i] || a[i] > c[i]) {
-        return s.guides.as_ref().map_or(p, |g| vec3(g.carry(a)));
+        return s.guides.as_ref().map_or(p, |g| Vec3::from(g.carry(a)));
     }
-    let basis: [_; 3] = std::array::from_fn(|i| g.map.basis(i, a[i]));
-    let mut out = p;
-    for (i, x) in basis[0].1.iter().enumerate() {
-        for (j, y) in basis[1].1.iter().enumerate() {
-            for (l, z) in basis[2].1.iter().enumerate() {
-                let at = ((basis[0].0 + i) * g.counts[1] + basis[1].0 + j) * g.counts[2] + basis[2].0 + l;
-                if let Some(m) = by.get(at) {
-                    out += vec3(*m) * (x[0] * y[0] * z[0]);
-                }
-            }
-        }
-    }
-    out
+    Vec3::from(bent.eval(a))
 }
 
 // ---- the dialog ----
@@ -496,9 +479,12 @@ fn reset_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut LatticeBody, inp
 // ---- the view ----
 
 /// A curve as it is bent, on screen at even steps.
-fn line(proj: &Proj, g: &Grid, s: &Shape, by: &[[f64; 3]], i: usize) -> Vec<Pos2> {
+fn line(proj: &Proj, g: &Grid, s: &Shape, bent: &LatticeMap, i: usize) -> Vec<Pos2> {
     let Some(guides) = &s.guides else { return Vec::new() };
-    (0..=PIECES).filter_map(|n| proj.to_screen(moved(g, s, by, vec3(guides.at(i, n as f64 / PIECES as f64))))).filter(|p| p.is_finite()).collect()
+    (0..=PIECES)
+        .filter_map(|n| proj.to_screen(moved(g, s, bent, Vec3::from(guides.at(i, n as f64 / PIECES as f64)))))
+        .filter(|p| p.is_finite())
+        .collect()
 }
 
 /// A place on the screen, as the maths on it takes it.
@@ -519,9 +505,9 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, k: &LatticeBody, g: &Arc<Grid>, p
         return None;
     }
     let s = shape(app, k, g);
-    let by = displacements(k, g, &s);
+    let bent = bent(k, g, &s);
     (0..k.curves.len())
-        .map(|i| (i, along(&line(proj, g, &s, &by, i), pos).1))
+        .map(|i| (i, along(&line(proj, g, &s, &bent, i), pos).1))
         .filter(|(_, d)| *d <= 7.0)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
@@ -568,15 +554,15 @@ struct Grips {
     dial: Option<Round>,
 }
 
-fn grips(proj: &Proj, k: &LatticeBody, g: &Grid, s: &Shape, by: &[[f64; 3]]) -> Option<Grips> {
+fn grips(proj: &Proj, k: &LatticeBody, g: &Grid, s: &Shape, bent: &LatticeMap) -> Option<Grips> {
     let guides = s.guides.as_ref()?;
     let i = k.curve.filter(|i| *i < k.curves.len())?;
-    let place = |at: f64| moved(g, s, by, vec3(guides.at(i, at)));
+    let place = |at: f64| moved(g, s, bent, Vec3::from(guides.at(i, at)));
     let pivots: Vec<Pos2> = k.curves[i].pivots.iter().filter_map(|p| proj.to_screen(place(p.at))).collect();
     let mut out = Grips { pivots, ring: None, dial: None };
     if let Some(p) = k.curves[i].pivots.get(k.pivot) {
         let c = place(p.at);
-        let [t, left, up] = guides.frame(i, p.at).map(vec3);
+        let [t, left, up] = guides.frame(i, p.at).map(Vec3::from);
         let (sin, cos) = cad_geom::det::sin_cos(p.direction.to_radians());
         let back = p.to_start && k.curves[i].parent.is_none();
         out.ring = Round::new(proj, c, up, left, RING);
@@ -606,8 +592,8 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, k: &LatticeBody, g: &Arc
         return false;
     }
     let s = shape(app, k, g);
-    let by = displacements(k, g, &s);
-    grips(proj, k, g, &s, &by).is_some_and(|h| h.all(k).iter().any(|(_, at)| grab(*at).contains(p)))
+    let bent = bent(k, g, &s);
+    grips(proj, k, g, &s, &bent).is_some_and(|h| h.all(k).iter().any(|(_, at)| grab(*at).contains(p)))
 }
 
 /// Draws the curves and the shown one's grips, and drags them.
@@ -623,10 +609,10 @@ pub(crate) fn show(
 ) {
     let t = Tokens::get();
     let s = shape(app, k, g);
-    let by = displacements(k, g, &s);
+    let bent = bent(k, g, &s);
     for i in 0..k.curves.len() {
         let on = k.curve == Some(i);
-        let points = line(proj, g, &s, &by, i);
+        let points = line(proj, g, &s, &bent, i);
         if let Some(p) = points.get(PIECES / 3) {
             crate::scenario::publish_handle(&format!("lattice:curve_{i}"), *p);
         }
@@ -638,7 +624,7 @@ pub(crate) fn show(
         k.held = None;
         return;
     }
-    let Some(h) = grips(proj, k, g, &s, &by) else {
+    let Some(h) = grips(proj, k, g, &s, &bent) else {
         k.held = None;
         return;
     };
@@ -700,7 +686,7 @@ pub(crate) fn show(
             if k.held.is_none() {
                 k.record(inputs);
                 // Along the curve as it was: it bends anew under the drag.
-                k.held = Some(line(proj, g, &s, &by, i));
+                k.held = Some(line(proj, g, &s, &bent, i));
             }
             let free = crate::tool_modifiers::manipulator_free();
             let snap = |v: f64, step: f64| (v / step).round() * step;

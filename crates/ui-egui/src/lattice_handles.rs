@@ -4,10 +4,9 @@
 //! past the arrows scale, one direction each, with a larger one that scales all three. One point
 //! alone has nothing to turn or scale, so only the arrows show.
 use cad_geom::dimension::{screen_along, screen_distance, screen_unit};
-use cad_geom::vec_geom::scaled_about;
-use cad_geom::vector::dot;
 use cad_values::Vec3;
 use egui::{Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, vec2};
+use solidcraft_kernel::services::deform_place::{components, scaled_about};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -140,10 +139,12 @@ fn triad(k: &LatticeBody, base: &[Vec3]) -> Option<Triad> {
 
 /// How far from the eye `p` lies among others, looking along `view`.
 fn depth(p: Vec3, view: Vec3) -> f64 {
-    dot(p.into(), view.into())
+    let [far] = components(p, [view]);
+    far
 }
 
-fn unit(v: Vec2) -> Option<Vec2> {
+/// The unit direction of `v` on screen.
+fn way(v: Vec2) -> Option<Vec2> {
     screen_unit([v.x.into(), v.y.into()]).map(|[x, y]| vec2(x as f32, y as f32))
 }
 
@@ -159,10 +160,10 @@ fn squares(proj: &Proj, t: &Triad) -> Vec<(usize, Pos2, Vec2, f32)> {
             let at = proj.to_screen(t.center + t.frame[a] * (OUT * l))?;
             let v = at - c;
             // Pointing at the eye there is no way out to drag along.
-            (v.length() > 30.0).then_some((a, at, unit(v)?, v.length()))
+            (v.length() > 30.0).then_some((a, at, way(v)?, v.length()))
         })
         .collect();
-    out.extend(unit(ALL_AT).map(|way| (3, c + ALL_AT, way, ALL_AT.length())));
+    out.extend(way(ALL_AT).map(|way| (3, c + ALL_AT, way, ALL_AT.length())));
     out
 }
 

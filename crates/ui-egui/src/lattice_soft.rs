@@ -121,8 +121,8 @@ pub(crate) fn carried(picked: &BTreeSet<usize>, old: [usize; 3], new: [usize; 3]
             (t.round() as usize).clamp(1, to - 2)
         }
     };
-    let index = |p: [usize; 3], n: [usize; 3]| (p[0] * n[1] + p[1]) * n[2] + p[2];
-    let place = |i: usize, n: [usize; 3]| [i / (n[1] * n[2]), i / n[2] % n[1], i % n[2]];
+    let index = |[i, j, k]: [usize; 3], [_, ny, nz]: [usize; 3]| (i * ny + j) * nz + k;
+    let place = |i: usize, [_, ny, nz]: [usize; 3]| [i / (ny * nz), i / nz % ny, i % nz];
     let all = |i: usize, from: [usize; 3], to: [usize; 3]| {
         let p = place(i, from);
         index([map(p[0], from[0], to[0]), map(p[1], from[1], to[1]), map(p[2], from[2], to[2])], to)

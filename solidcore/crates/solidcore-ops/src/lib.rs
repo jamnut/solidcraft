@@ -62,6 +62,7 @@ pub mod curve_sweep;
 pub mod cylinder_circle;
 pub mod cylinder_wall;
 pub mod datum;
+pub mod deform_draw;
 mod deformed;
 pub mod develop;
 pub mod dome;
