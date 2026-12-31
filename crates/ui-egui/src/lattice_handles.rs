@@ -93,6 +93,19 @@ pub(crate) fn boxed(app: &SolveApp, proj: &Proj, takes: impl Fn(Pos2) -> bool) -
     positions(k, &shape(app, k, &g).base).iter().enumerate().filter(|(_, p)| proj.to_screen(**p).is_some_and(&takes)).map(|(i, _)| i).collect()
 }
 
+/// A click while guide curves are picked, on one where it is drawn, bent off its sketch: shows it.
+pub(crate) fn curve_click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    let Some(d) = app.dialog.as_ref().filter(|_| app.applying.is_none()) else { return false };
+    let Some((k, g)) = lattice(d).filter(|k| k.click == 2).and_then(|k| Some((k, grid(app, k, &d.inputs)?))) else { return false };
+    let Some(i) = lattice_curves::hit(app, proj, k, &g, pos) else { return false };
+    if let Some(Kind::LatticeBody(k)) = app.dialog.as_mut().map(|d| &mut d.kind)
+        && k.curve != Some(i)
+    {
+        k.show_curve(Some(i));
+    }
+    true
+}
+
 /// Pick the points: replace the picks, add them, or toggle each one.
 pub(crate) fn apply_picks(app: &mut SolveApp, points: Vec<usize>, add: bool, toggle: bool) {
     let Some(Kind::LatticeBody(k)) = app.dialog.as_mut().map(|d| &mut d.kind) else { return };

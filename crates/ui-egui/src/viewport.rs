@@ -14939,6 +14939,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A point of the lattice; a plain click beside them lets go of the picks.
                 let at = if let Some((Hit::TsplineMarker { handle }, _)) = &cand { vec![*handle] } else { Vec::new() };
                 crate::lattice_handles::apply_picks(app, at, add, allow_toggle);
+            } else if !matches!(&cand, Some((_, Some(Sel::SketchCurve { .. })))) && crate::lattice_handles::curve_click(app, &proj, p) {
+                // A guide curve where it is drawn: shown, with its pivots.
             } else if crate::tspline_edit::owns_pointer(app, &proj, p) {
                 // A click on a T-spline weight ring's band or a fill's rim marker is the ring's or
                 // the marker's: it picks nothing under it and keeps the cage picks.
