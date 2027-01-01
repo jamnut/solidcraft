@@ -324,6 +324,29 @@ fn axis_line(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>) ->
     Some((o, unit_direction(d)?))
 }
 
+/// Bend's axis as [`axis_line`] gives it, or from a picked sketch circle or arc: the line through its
+/// centre, square to its sketch, as the command takes it (its radius is not used). Only Bend turns
+/// round a sketch's circle; Twist and Taper take lines.
+fn bend_axis_line(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>) -> Option<(Vec3, Vec3)> {
+    match picked(inputs, BEND_AXIS).and_then(|sel| sketch_round_axis(app, sel)) {
+        Some(round) => Some(round),
+        None => axis_line(app, inputs, extra),
+    }
+}
+
+/// The axis of a picked sketch circle or arc: its centre and its sketch's unit normal.
+fn sketch_round_axis(app: &SolveApp, sel: &Sel) -> Option<(Vec3, Vec3)> {
+    let Sel::SketchCurve { id, .. } = sel else { return None };
+    let sketch = crate::dialogs::picks_sketch(app, std::slice::from_ref(sel), None)?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = st.sketch(sketch)?;
+    let curve = ss.sketch.curves.get(ss.sketch.curve_index(id)?)?;
+    let (solidcraft_engine::sketch::CurveKind::Circle { c, .. } | solidcraft_engine::sketch::CurveKind::Arc { c, .. }) = curve.kind else {
+        return None;
+    };
+    Some((ss.plane.to_world(ss.sketch.point(c)?), unit_direction(ss.plane.normal())?))
+}
+
 /// Twist and Taper as the view shows them: the axis `(origin, dir)`, the range's start and length
 /// along it, and how far the bodies reach from the axis (at least a little).
 pub(crate) struct Range {
@@ -881,7 +904,7 @@ impl BendView {
 pub(crate) fn bend_view(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: &Map<String, Value>) -> Option<BendView> {
     let b = bend_box(app, &picked_bodies(inputs))?;
     let u = ring_dir(app, k, inputs, extra, b)?;
-    let axis = if bends_round(k, inputs, extra) { Some(axis_line(app, inputs, extra)?) } else { None };
+    let axis = if bends_round(k, inputs, extra) { Some(bend_axis_line(app, inputs, extra)?) } else { None };
     let faces_second = faces_second(k, b, u, axis.map(|(_, dir)| dir));
     let (plane, placed) = if let Some((_, dir)) = axis {
         let plane = picked_plane(app, inputs, extra, Some(dir))?;
@@ -1498,7 +1521,7 @@ fn bend_command(app: &SolveApp, k: &DeformBody, inputs: &[SelInput], extra: &Map
     let mut p = json!({ "bodies": bodies, "tolerance": k.tolerance });
     let b = bend_box(app, bodies).ok_or_else(needed)?;
     let u = ring_dir(app, k, inputs, extra, b).ok_or_else(needed)?;
-    let axis = if round { Some(axis_line(app, inputs, extra).ok_or_else(needed)?.1) } else { None };
+    let axis = if round { Some(bend_axis_line(app, inputs, extra).ok_or_else(needed)?.1) } else { None };
     let mut plane = json!({
         "direction": direction_arg(app, k, bodies, inputs, extra)?,
         "facing": if faces_second(k, b, u, axis) { "second" } else { "first" },
@@ -1875,7 +1898,7 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
 /// Whether a bend stored by its axis and neutral plane alone starts at the end the dialog, whose plane runs
 /// `along`, calls the last: the way round its axis said which.
 fn stored_backwards(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>, along: Vec3) -> bool {
-    let frame = axis_line(app, inputs, extra).and_then(|axis| round_axis(axis, picked_plane(app, inputs, extra, Some(axis.1))?));
+    let frame = bend_axis_line(app, inputs, extra).and_then(|axis| round_axis(axis, picked_plane(app, inputs, extra, Some(axis.1))?));
     frame.is_some_and(|f| opposed(f.along, along))
 }
 
