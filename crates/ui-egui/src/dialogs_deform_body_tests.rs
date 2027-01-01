@@ -533,6 +533,36 @@ fn a_bend_takes_its_picks_and_reopens_on_them() {
     assert!(same_bend(&f, &frame_of(&h, &again)));
 }
 
+/// Bend goes round a picked sketch circle, as its command does: the axis through the circle's centre,
+/// square to its sketch (its radius is not used), with a line of the same sketch as the neutral plane.
+/// A plate 1.2 thick along y = 0 to -1.2, a circle centred at (0, 30) on XY and a line along y = 0 give
+/// the bend of radius 30 that the command's own test has. OK ran nothing before: the dialog read a
+/// sketch curve as an axis only when it was straight.
+#[test]
+fn a_bend_goes_round_a_picked_sketch_circle() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [0, -1.2, -4], "length": 20, "width": 1.2, "height": 8, "body_name": "Plate"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Wrap"})).unwrap()["sketch"].as_u64().unwrap();
+    let circle =
+        h.app.run("sketch.circle.center", json!({"center": [0, 30], "diameter": 10})).unwrap()["created"]["curves"][0].as_str().unwrap().to_string();
+    let line = h.app.run("sketch.line", json!({"points": [[-5, 0], [25, 0]]})).unwrap()["created"]["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let curve = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+    let mut d = dialog(&h, "body.bend", vec![vec![body("Plate")]]);
+    bend(&mut d).picked = true;
+    pick(&mut d, "Axis", curve(&circle));
+    pick(&mut d, "Neutral plane", curve(&line));
+    let f = frame_of(&h, &d);
+    assert!((f.radius() - 30.0).abs() < 1e-9, "{f:?}");
+    let p = params(&h, &d);
+    assert_eq!((&p["axis"], &p["neutral"]), (&json!({"curve": circle, "sketch": sketch}), &json!({"curve": line, "sketch": sketch})), "{p}");
+    dialogs::run_dialog(&mut h.app, &d).expect("bend runs");
+    let state = h.app.session.model.state();
+    let m = solidcraft_engine::kernel::measure(&state.body("Plate").unwrap().body).unwrap();
+    let bent = 20.0 * 8.0 * 1.2 * (1.0 + 1.2 / (2.0 * 30.0));
+    assert!((m.volume - bent).abs() < 0.1, "volume {} against {bent}", m.volume);
+}
+
 /// Bend's axis and neutral plane are both picked or both placed, as the toggle says, and its start and end
 /// each by the buttons in their rows. Every mix bends in the view as its feature does, and comes back as it
 /// was left.
